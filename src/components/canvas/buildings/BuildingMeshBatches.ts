@@ -1,17 +1,18 @@
 import * as THREE from 'three';
 import { cacheBatchedDrawList } from '../performance/batchedDrawCache';
 import { isGroundShadow } from '../performance/groundShadows';
-import { getColorBatchMaterial } from '../performance/colorBatchMaterials';
+import { getColorBatchMaterial, getPackedBatchSurface } from '../performance/colorBatchMaterials';
 import { BatchStructureSnapshot } from './BatchStructureSnapshot';
 import { getShearedBatchMaterial } from '../performance/shearedBatchMaterial';
 
 const IDENTITY_MAT = new THREE.Matrix4();
 
-interface Part { source: THREE.Mesh; geometry: THREE.BufferGeometry; material: THREE.Material; allowShear: boolean; color?: THREE.Color; }
-interface Binding { source: THREE.Mesh; id: number; initialized: boolean; enabled: boolean | null; allowShear: boolean; color?: THREE.Color; }
-interface Batch { mesh: THREE.BatchedMesh; geometries: string; bindings: Binding[]; visibleCount: number; }
-interface Source { mesh: THREE.Mesh; bindings: { batch: Batch; binding: Binding }[]; world: THREE.Matrix4; initialized: boolean; safe: boolean; direct: boolean; allowShear: boolean; }
-interface Branch { root: THREE.Object3D; sources: Source[]; visible: boolean | null; }
+interface Part { source: THREE.Mesh; geometry: THREE.BufferGeometry; material: THREE.Material; allowShear: boolean; tint?: THREE.MeshStandardMaterial; }
+interface Binding { source: THREE.Mesh; geometry: THREE.BufferGeometry; id: number; initialized: boolean; enabled: boolean | null; allowShear: boolean; color?: THREE.Vector4; }
+interface Batch { mesh: THREE.BatchedMesh; bindings: Binding[]; visibleCount: number; }
+interface Source { mesh: THREE.Mesh; bindings: { batch: Batch; binding: Binding }[]; world: THREE.Matrix4; initialized: boolean; safe: boolean; direct: boolean; allowShear: boolean; enabled?: boolean; }
+interface Branch { root: THREE.Object3D; sources: Source[]; visible: boolean | null; staticSettled: boolean; }
+type PreparePart = (geometry: THREE.BufferGeometry, material: THREE.Material) => { geometry: THREE.BufferGeometry; material: THREE.Material } | undefined;
 
 export class BuildingMeshBatches {
   readonly group = new THREE.Group();
@@ -27,6 +28,11 @@ export class BuildingMeshBatches {
   private local = new THREE.Matrix4();
   private groupWorld = new THREE.Matrix4();
   private structure: BatchStructureSnapshot | null = null;
+  private readonly preparePart?: PreparePart;
+
+  constructor(preparePart?: PreparePart) {
+    this.preparePart = preparePart;
+  }
 
   syncIfChanged(root: THREE.Group): boolean {
     if (root === this.root && this.structure?.matches(root, this.originalLayers)) return false;
@@ -42,29 +48,34 @@ export class BuildingMeshBatches {
     const entries = new Map<string, Part[]>();
     const usedGeometry = new Set<string>();
     const schemas = new Map<THREE.BufferGeometry, string>();
+    const tint = new THREE.Vector4();
     root.traverse(object => {
       if (!(object instanceof THREE.Mesh) || object instanceof THREE.InstancedMesh || object instanceof THREE.BatchedMesh || object instanceof THREE.SkinnedMesh) return;
       const materials = Array.isArray(object.material) ? object.material : [object.material];
       if (materials.some(mat => !mat.visible || (mat.transparent && !isGroundShadow(object, mat)) || ('wireframe' in mat && mat.wireframe)) || object.morphTargetInfluences?.length || object.customDepthMaterial || object.customDistanceMaterial) return;
-      const geometry: THREE.BufferGeometry = object.geometry;
-      if (!geometry.attributes.position || Object.keys(geometry.morphAttributes).length) return;
-      const groups = Array.isArray(object.material) ? geometry.groups : [{ start: 0, count: Infinity, materialIndex: 0 }];
+      const sourceGeometry: THREE.BufferGeometry = object.geometry;
+      if (!sourceGeometry.attributes.position || Object.keys(sourceGeometry.morphAttributes).length) return;
+      const groups = Array.isArray(object.material) ? sourceGeometry.groups : [{ start: 0, count: Infinity, materialIndex: 0 }];
       if (!groups.length || groups.some(part => !materials[part.materialIndex ?? 0])) return;
       let tagged = false;
       for (let parent: THREE.Object3D | null = object; parent && parent !== root; parent = parent.parent) {
         if (parent.userData.allowShearedBatching === true) { tagged = true; break; }
       }
       const allowShear = tagged && materials.every(material => Boolean(getShearedBatchMaterial(getColorBatchMaterial(material) ?? material)));
-      let schema = schemas.get(geometry);
-      if (schema === undefined) {
-        schema = Object.entries(geometry.attributes).sort(([a], [b]) => a.localeCompare(b))
-          .map(([name, attr]) => `${name}:${attr.itemSize}:${attr.normalized}:${attr.array.constructor.name}`).join(',');
-        schemas.set(geometry, schema);
-      }
       for (const part of groups) {
+        const sourceMaterial = materials[part.materialIndex ?? 0];
+        const mapped = this.preparePart?.(sourceGeometry, sourceMaterial);
+        const geometry = mapped?.geometry ?? sourceGeometry;
+        const originalMaterial = mapped?.material ?? sourceMaterial;
         const start = Math.max(part.start, geometry.drawRange.start);
         const end = Math.min(part.start + part.count, geometry.drawRange.start + geometry.drawRange.count, geometry.index?.count ?? geometry.attributes.position.count);
         if (end <= start) continue;
+        let schema = schemas.get(geometry);
+        if (schema === undefined) {
+          schema = Object.entries(geometry.attributes).sort(([a], [b]) => a.localeCompare(b))
+            .map(([name, attr]) => `${name}:${attr.itemSize}:${attr.normalized}:${attr.array.constructor.name}`).join(',');
+          schemas.set(geometry, schema);
+        }
         const geometryKey = `${geometry.uuid}:${start}:${end}`;
         usedGeometry.add(geometryKey);
         let prepared = this.prepared.get(geometryKey);
@@ -76,14 +87,13 @@ export class BuildingMeshBatches {
           prepared.setIndex(new THREE.BufferAttribute(index, 1));
           this.prepared.set(geometryKey, prepared);
         }
-        const originalMaterial = materials[part.materialIndex ?? 0];
         const colorMaterial = getColorBatchMaterial(originalMaterial);
         const baseMaterial = colorMaterial ?? originalMaterial;
         const material = allowShear ? getShearedBatchMaterial(baseMaterial)! : baseMaterial;
         const key = `${material.uuid}:${object.castShadow}:${object.receiveShadow}:${object.renderOrder}:${object.layers.mask}:${object.frustumCulled}:${schema}`;
         let list = entries.get(key);
         if (!list) { list = []; entries.set(key, list); }
-        list.push({ source: object, geometry: prepared, material, allowShear, color: colorMaterial ? (originalMaterial as THREE.MeshStandardMaterial).color : undefined });
+        list.push({ source: object, geometry: prepared, material, allowShear, tint: colorMaterial ? originalMaterial as THREE.MeshStandardMaterial : undefined });
       }
     });
 
@@ -94,13 +104,13 @@ export class BuildingMeshBatches {
     }
     for (const [key, parts] of entries) {
       if (!eligible(parts)) continue;
-      const geometries = [...new Set(parts.map(part => part.geometry))];
-      const signature = geometries.map(geo => geo.uuid).sort().join(':');
       let batch = this.batches.get(key);
-      if (batch && (batch.geometries !== signature || batch.bindings.length !== parts.length || batch.bindings.some((binding, i) => binding.source !== parts[i].source))) {
+      if (batch && (batch.bindings.length !== parts.length || batch.bindings.some((binding, i) =>
+        binding.source !== parts[i].source || binding.geometry !== parts[i].geometry))) {
         this.group.remove(batch.mesh); batch.mesh.dispose(); batch = undefined;
       }
       if (!batch) {
+        const geometries = [...new Set(parts.map(part => part.geometry))];
         const vertices = geometries.reduce((sum, geo) => sum + geo.attributes.position.count, 0);
         const indices = geometries.reduce((sum, geo) => sum + geo.index!.count, 0);
         const mesh = new THREE.BatchedMesh(2 ** Math.ceil(Math.log2(parts.length)), vertices, indices, parts[0].material);
@@ -112,19 +122,23 @@ export class BuildingMeshBatches {
         mesh.sortObjects = Boolean(parts[0].material.transparent);
         mesh.raycast = () => {};
         const ids = new Map(geometries.map(geo => [geo, mesh.addGeometry(geo)]));
-        batch = { mesh, geometries: signature, bindings: [], visibleCount: 0 };
+        batch = { mesh, bindings: [], visibleCount: 0 };
         for (const part of parts) {
           const id = mesh.addInstance(ids.get(part.geometry)!);
-          batch.bindings.push({ source: part.source, id, initialized: false, enabled: null, allowShear: part.allowShear });
+          batch.bindings.push({ source: part.source, geometry: part.geometry, id, initialized: false, enabled: null, allowShear: part.allowShear });
         }
         cacheBatchedDrawList(mesh);
         this.batches.set(key, batch); this.group.add(mesh);
       }
       for (let i = 0; i < parts.length; i++) {
         const part = parts[i], binding = batch.bindings[i];
-        if (part.color && (!binding.color || !binding.color.equals(part.color))) {
-          batch.mesh.setColorAt(binding.id, part.color);
-          if (binding.color) binding.color.copy(part.color); else binding.color = part.color.clone();
+        if (part.tint) {
+          const { r, g, b } = part.tint.color;
+          tint.set(r, g, b, getPackedBatchSurface(part.tint));
+          if (!binding.color?.equals(tint)) {
+            batch.mesh.setColorAt(binding.id, tint);
+            if (binding.color) binding.color.copy(tint); else binding.color = tint.clone();
+          }
         }
         if (!this.originalLayers.has(part.source)) this.originalLayers.set(part.source, part.source.layers.mask);
         part.source.layers.mask = 0;
@@ -148,9 +162,10 @@ export class BuildingMeshBatches {
           source.direct = direct;
           if (source.allowShear !== binding.allowShear) source.initialized = false;
           source.allowShear = binding.allowShear;
+          source.enabled = undefined;
           source.bindings = []; sources.set(binding.source, source);
           let branch = branches.get(branchRoot);
-          if (!branch) { branch = { root: branchRoot, sources: [], visible: null }; branches.set(branchRoot, branch); }
+          if (!branch) { branch = { root: branchRoot, sources: [], visible: null, staticSettled: false }; branches.set(branchRoot, branch); }
           branch.sources.push(source);
         }
         source.bindings.push({ batch, binding });
@@ -173,10 +188,14 @@ export class BuildingMeshBatches {
     for (const branch of this.branches) {
       const branchVisible = branch.root.parent === root && branch.root.visible;
       if (!branchVisible && branch.visible === false) continue;
+      if (branchVisible && branch.visible === true && branch.staticSettled && !moved && branch.root.userData.staticBranch === true) continue;
+      const wasHidden = branch.visible !== true;
       branch.visible = branchVisible;
       if (branchVisible) this.markVisible(branch.root);
+      let allSettled = branchVisible && branch.root.userData.staticBranch === true;
       for (const source of branch.sources) {
-        const visible = branchVisible && (source.direct ? source.mesh.visible : this.visibleWithinRoot(source.mesh));
+        const visible = branchVisible && source.mesh.visible && (source.direct ||
+          (source.mesh.parent !== null && this.visibleWithinRoot(source.mesh.parent)));
         const changed = visible && (!source.initialized || !source.world.equals(source.mesh.matrixWorld));
         if (changed) {
           source.world.copy(source.mesh.matrixWorld); source.initialized = true;
@@ -187,6 +206,9 @@ export class BuildingMeshBatches {
           const targetMask = source.safe ? 0 : this.originalLayers.get(source.mesh)!;
           if (source.mesh.layers.mask !== targetMask) source.mesh.layers.mask = targetMask;
         }
+        if (!changed && !moved && source.enabled === enabled) continue;
+        if (wasHidden && !enabled) { allSettled = false; }
+        source.enabled = enabled;
         let transformed = false;
         for (const { batch, binding } of source.bindings) {
           if (binding.enabled !== enabled) {
@@ -205,6 +227,7 @@ export class BuildingMeshBatches {
           }
         }
       }
+      branch.staticSettled = allSettled;
     }
     for (const batch of this.batches.values()) {
       batch.mesh.matrixWorld.copy(this.group.matrixWorld);

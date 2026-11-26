@@ -3,6 +3,8 @@ import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { SHARED_BUILDING_MATS } from '../../buildingMaterials';
 import { isObjectEffectivelyVisible } from '../../common/BuildingPrimitives';
+import { optimizePointLightMaterial } from '../../../performance/pointLightRange';
+import { registerColorBatchMaterial, registerSurfaceBatchMaterial } from '../../../performance/colorBatchMaterials';
 import { characterEntities } from '../../../../../engine/ecs/world';
 import type { GameEntity } from '../../../../../engine/ecs/world';
 
@@ -16,6 +18,15 @@ const MULE_MATS = {
   lanternOn: new THREE.MeshBasicMaterial({ color: '#fbbf24' }),
   lanternOff: new THREE.MeshStandardMaterial({ color: '#475569', roughness: 0.5 }),
 };
+
+for (const material of Object.values(MULE_MATS)) {
+  if (material instanceof THREE.MeshStandardMaterial) {
+    optimizePointLightMaterial(material);
+    registerSurfaceBatchMaterial(material);
+  } else if (material instanceof THREE.MeshBasicMaterial) {
+    registerColorBatchMaterial(material);
+  }
+}
 
 function TiedMule({
   position,

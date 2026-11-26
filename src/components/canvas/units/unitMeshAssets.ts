@@ -1,6 +1,7 @@
 import { createUnitHeadGeometry } from './unitHeadGeometry';
 import * as THREE from 'three';
 import { optimizePointLightMaterial } from '../performance/pointLightRange';
+import { registerColorBatchMaterial } from '../performance/colorBatchMaterials';
 
 export const SHARED_STATIC_MATS = {
   ironSteel: new THREE.MeshStandardMaterial({ color: '#94a3b8', roughness: 0.3, metalness: 0.6, flatShading: true }),
@@ -22,7 +23,14 @@ export const SHARED_STATIC_MATS = {
   selectionRingMat: new THREE.MeshBasicMaterial({ color: '#38bdf8', side: THREE.DoubleSide }),
 };
 
-for (const material of Object.values(SHARED_STATIC_MATS)) if (material instanceof THREE.MeshStandardMaterial) optimizePointLightMaterial(material);
+for (const material of Object.values(SHARED_STATIC_MATS)) {
+  if (material instanceof THREE.MeshStandardMaterial) {
+    optimizePointLightMaterial(material);
+    registerColorBatchMaterial(material);
+  } else if (material instanceof THREE.MeshBasicMaterial && material.visible && !material.transparent) {
+    registerColorBatchMaterial(material);
+  }
+}
 
 export const SHARED_GEOS = {
   leg: new THREE.BoxGeometry(0.11, 0.32, 0.12),

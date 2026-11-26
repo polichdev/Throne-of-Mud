@@ -1,6 +1,7 @@
 import * as THREE from 'three';
+import { getPackedBatchSurface } from '../performance/colorBatchMaterials';
 
-type MaterialState = { material: THREE.Material; visible: boolean; transparent: boolean; wireframe: boolean; color?: [number, number, number] };
+type MaterialState = { material: THREE.Material; visible: boolean; transparent: boolean; wireframe: boolean; color?: [number, number, number]; surface?: number };
 type AttributeState = { name: string; attribute: THREE.BufferAttribute | THREE.InterleavedBufferAttribute; count: number; itemSize: number; normalized: boolean; arrayType: Function };
 type GeometryState = { geometry: THREE.BufferGeometry; index: THREE.BufferAttribute | null; indexCount: number; start: number; count: number; attributes: AttributeState[]; groups: { start: number; count: number; materialIndex?: number }[]; morphCount: number };
 type NodeState = { object: THREE.Object3D; parent: THREE.Object3D | null; childCount: number; allowShear: boolean; lightCast?: boolean; mesh?: THREE.Mesh; geometry?: THREE.BufferGeometry; materials?: THREE.Material[]; multiMaterial?: boolean; layer?: number; cast?: boolean; receive?: boolean; order?: number; cull?: boolean; morphCount?: number; depth?: THREE.Material; distance?: THREE.Material };
@@ -24,7 +25,8 @@ export class BatchStructureSnapshot {
         for (const material of materials) if (!this.materials.has(material)) {
           const color = 'color' in material && material.color instanceof THREE.Color ? material.color : null;
           this.materials.set(material, { material, visible: material.visible, transparent: material.transparent,
-            wireframe: 'wireframe' in material && Boolean(material.wireframe), color: color ? [color.r, color.g, color.b] : undefined });
+            wireframe: 'wireframe' in material && Boolean(material.wireframe), color: color ? [color.r, color.g, color.b] : undefined,
+            surface: material instanceof THREE.MeshStandardMaterial ? getPackedBatchSurface(material) : undefined });
         }
       }
       this.nodes.push(state);
@@ -52,6 +54,7 @@ export class BatchStructureSnapshot {
       if (m.visible !== state.visible || m.transparent !== state.transparent || ('wireframe' in m && Boolean(m.wireframe)) !== state.wireframe) return false;
       const color = 'color' in m && m.color instanceof THREE.Color ? m.color : null;
       if (state.color ? !color || color.r !== state.color[0] || color.g !== state.color[1] || color.b !== state.color[2] : Boolean(color)) return false;
+      if (state.surface !== undefined && getPackedBatchSurface(m as THREE.MeshStandardMaterial) !== state.surface) return false;
     }
     for (const state of this.geometries.values()) {
       const g = state.geometry;

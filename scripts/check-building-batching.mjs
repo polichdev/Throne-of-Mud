@@ -35,7 +35,7 @@ const { BuildingMeshBatches } = await import('../src/components/canvas/buildings
 const { addSceneRenderTask } = await import('../src/components/canvas/performance/sceneRenderTasks.ts');
 const { StablePointLights } = await import('../src/components/canvas/performance/StablePointLights.tsx');
 const { cacheBatchedDrawList } = await import('../src/components/canvas/performance/batchedDrawCache.ts');
-const { getColorBatchMaterial } = await import('../src/components/canvas/performance/colorBatchMaterials.ts');
+const { getColorBatchMaterial, getPackedBatchSurface } = await import('../src/components/canvas/performance/colorBatchMaterials.ts');
 const { buildingEntities } = await import('../src/engine/ecs/world.ts');
 extend(THREE); globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 globalThis.window = { __lastCameraTarget: [16, 16], __lastCameraZoom: 38 };
@@ -69,7 +69,7 @@ function parts(scene, layers) {
         if (!instance.active || !instance.visible) continue;
         const info = mesh.getGeometryRangeAt(instance.geometryIndex);
         const matrix = new THREE.Matrix4(); mesh.getMatrixAt(mesh._instanceInfo.indexOf(instance), matrix); matrix.premultiply(mesh.matrixWorld);
-        const color = mesh._colorsTexture ? new THREE.Color() : undefined;
+        const color = mesh._colorsTexture ? new THREE.Vector4() : undefined;
         if (color) mesh.getColorAt(mesh._instanceInfo.indexOf(instance), color);
         parts.push({ mesh, matrix, material: mesh.material, color, begin: info.indexStart, end: info.indexStart + info.indexCount });
       }
@@ -90,8 +90,8 @@ function triangles(drawParts) {
   for (const { mesh, matrix, material, color, begin, end } of drawParts) {
     const geo = mesh.geometry, normalMatrix = new THREE.Matrix3().getNormalMatrix(matrix);
     const shared = getColorBatchMaterial(material);
-    const effectiveColor = color ?? (shared ? material.color : null);
-    const colorKey = effectiveColor ? `:${effectiveColor.r.toFixed(5)},${effectiveColor.g.toFixed(5)},${effectiveColor.b.toFixed(5)}` : '';
+    const effectiveColor = color ?? (shared ? new THREE.Vector4(material.color.r, material.color.g, material.color.b, getPackedBatchSurface(material)) : null);
+    const colorKey = effectiveColor ? `:${effectiveColor.x.toFixed(5)},${effectiveColor.y.toFixed(5)},${effectiveColor.z.toFixed(5)},${effectiveColor.w}` : '';
     const key = `${shared?.uuid ?? material.uuid}${colorKey}:${mesh.castShadow}:${mesh.receiveShadow}`;
     const list = buckets.get(key) ?? []; buckets.set(key, list);
     for (let i = begin; i < end; i += 3) {
@@ -121,7 +121,7 @@ function draws(scene, layers) { return new Set(parts(scene, layers).map(part => 
 let scene = await draw(true), rig = parity(scene, '30 actual day building models');
 const before = draws(rig, false), after = draws(scene, true);
 assert.ok(after < before * 0.35, 'Multi-draw removes more than 65% of building draw submissions');
-assert.ok(after < 120, 'Compatible building colors share batches while preserving per-instance colors');
+assert.ok(after < 70, 'Compatible building materials share batches while preserving color and surface parameters');
 console.log(JSON.stringify({ buildings: 30, originalDraws: before, multiDraws: after, excludes: 'houses, residents, terrain, shadow pass and DOM; requires WEBGL_multi_draw' }));
 const smokePuffs = [];
 rig.traverse(object => { if (object.name === 'chimney-smoke') smokePuffs.push(object); });
@@ -168,7 +168,9 @@ buildingEntities.delete(buildings[3]); scene = await update({ buildingVersion: 2
 for (let i = 30; i < 101; i++) buildingEntities.add({ ...buildings[i % 30], id: `stress-${i}`, position: [2 + i % 10 * 3.5, .05, 2 + Math.floor(i / 10) % 10 * 3.5] });
 scene = await update({ buildingVersion: 3, selectedEntityId: null, time: { ...__state.time, hour: 12 } });
 rig = parity(scene, '100 actual building models');
-console.log(JSON.stringify({ buildings: 100, originalDraws: draws(rig, false), multiDraws: draws(scene, true), excludes: 'residents, terrain, shadows and DOM' }));
+const denseDraws = draws(scene, true);
+assert.ok(denseDraws < 80, '100 mixed buildings stay within the material submission budget');
+console.log(JSON.stringify({ buildings: 100, originalDraws: draws(rig, false), multiDraws: denseDraws, excludes: 'residents, terrain, shadows and DOM' }));
 if (process.env.PROFILE_BATCHES === '1') {
   const clonedRig = rig.clone(true), profileBatches = new BuildingMeshBatches();
   clonedRig.updateWorldMatrix(true, true);

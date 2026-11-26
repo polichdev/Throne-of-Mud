@@ -9,8 +9,11 @@ import { BackyardExtensionModel } from './BackyardExtensionModel';
 import { BACKYARD_MODELS, BackyardAnimals } from './BackyardExtensionModel';
 import { mergeStaticMeshParts } from '../../staticMeshParts';
 import type { StaticMeshPart } from '../../staticMeshParts';
+import { optimizePointLightMaterial } from '../../../performance/pointLightRange';
+import { registerSurfaceBatchMaterial } from '../../../performance/colorBatchMaterials';
 
-const cottageGlass = new THREE.MeshStandardMaterial({ color: '#101820', roughness: 0.8 });
+const cottageGlass = optimizePointLightMaterial(new THREE.MeshStandardMaterial({ color: '#101820', roughness: 0.8 }));
+registerSurfaceBatchMaterial(cottageGlass);
 
 function toStandard(geo: THREE.BufferGeometry): THREE.BufferGeometry {
   const g = geo.index ? geo.toNonIndexed() : geo;
@@ -149,7 +152,7 @@ function makeChimney(width: number, ridgeY: number, doubleFlue = false) {
   geos.push(toStandard(new THREE.BoxGeometry(width, 1.00, width).translate(-0.15, ridgeY - 0.02, -0.25)));
   geos.push(toStandard(new THREE.BoxGeometry(width + 0.10, 0.10, width + 0.10).translate(-0.15, ridgeY + 0.51, -0.25)));
   for (const dx of doubleFlue ? [-0.13, 0.13] : [0]) {
-    geos.push(toStandard(new THREE.CylinderGeometry(0.12, 0.14, 0.18, 12).translate(-0.15 + dx, ridgeY + 0.65, -0.25)));
+    geos.push(toStandard(new THREE.CylinderGeometry(0.12, 0.14, 0.18, 8).translate(-0.15 + dx, ridgeY + 0.65, -0.25)));
   }
   return mergeGeometries(geos)!;
 }

@@ -26,7 +26,24 @@ registerHooks({
     } else if (filename.endsWith('/engine/audio/AudioManager.ts')) {
       source = 'export const audioManager = new Proxy({}, { get: () => () => {} });';
     } else if (filename.endsWith('/units/unitTextures.ts')) {
-      source = "import * as THREE from 'three'; export const createTunicCanvas=()=>({}),createTrousersCanvas=()=>({}),createFaceCanvas=()=>({}),createLeatherCanvas=()=>({}),createShieldCanvas=()=>({}); export const makeTextureFromCanvas=()=>new THREE.Texture();";
+      source = `import * as THREE from 'three';
+        const textures = globalThis.__unitTextureFixtures = new Map();
+        const createCanvas = () => {
+          const id = textures.size + 1;
+          const row = (blue) => [id & 255, id >> 8, blue, 255, id & 255, id >> 8, blue + 1, 255];
+          const data = Uint8ClampedArray.from([...row(40), ...row(70)]);
+          return { width: 2, height: 2, data, getContext: () => ({ getImageData: () => ({ data }) }) };
+        };
+        export const createTunicCanvas = createCanvas, createTrousersCanvas = createCanvas, createFaceCanvas = createCanvas,
+          createLeatherCanvas = createCanvas, createShieldCanvas = createCanvas;
+        export const makeTextureFromCanvas = (canvas, repeatX = 1, repeatY = 1) => {
+          const texture = new THREE.CanvasTexture(canvas);
+          texture.repeat.set(repeatX, repeatY);
+          texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+          texture.colorSpace = THREE.SRGBColorSpace;
+          textures.set(textures.size + 1, texture);
+          return texture;
+        };`;
     } else if (/\.(ts|tsx)$/.test(filename) && filename.startsWith(root.replaceAll('\\', '/'))) source = fs.readFileSync(filename, 'utf8');
     if (source !== undefined) return { format: 'module', shortCircuit: true, source: ts.transpileModule(source, { fileName: filename,
       compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023, jsx: ts.JsxEmit.ReactJSX } }).outputText };
@@ -52,7 +69,7 @@ globalThis.__unitTestState = { selectedEntityId: null, selectedMilitiaSquadId: n
   setSelectedMilitiaSquadId(id) { globalThis.__unitTestState.selectedMilitiaSquadId = id; },
   registerTreeHit() {},
 };
-const units = Array.from({ length: 45 }, (_, i) => ({ id: `peasant-${i}`, characterClass: 'peasant', position: [8 + i % 9 * 2, 0, 8 + Math.floor(i / 9) * 2], path: [] }));
+const units = Array.from({ length: 50 }, (_, i) => ({ id: `peasant-${i}`, characterClass: 'peasant', position: [8 + i % 9 * 2, 0, 8 + Math.floor(i / 9) * 2], path: [] }));
 units.forEach(unit => characterEntities.add(unit));
 let prepareNativeDraws = false;
 const renderer = { extensions: { has: () => process.env.TEST_UNIT_MULTI_DRAW === '1' }, render(scene, camera) {
@@ -106,14 +123,32 @@ function parts(scene, respectLayers) {
   });
   return result;
 }
+function unitMaterialProperties(material, geometry, begin) {
+  const cacheKey = material.customProgramCacheKey();
+  if (!material.map?.isDataArrayTexture) return [material.toJSON(), cacheKey];
+  const vertex = geometry.index.getX(begin);
+  const attributes = geometry.attributes.unitTexture;
+  const layer = attributes.getX(vertex);
+  const pixels = material.map.image.data.subarray(layer * 16, (layer + 1) * 16);
+  const texture = globalThis.__unitTextureFixtures.get(pixels[0] + pixels[1] * 256);
+  assert.ok(texture, 'Texture array references a populated source layer');
+  const original = texture.image.getContext('2d').getImageData(0, 0, 2, 2).data;
+  assert.deepEqual([...pixels], [...original.subarray(8), ...original.subarray(0, 8)], 'Texture layer preserves source texels and orientation');
+  assert.equal(attributes.getY(vertex), texture.repeat.x);
+  assert.equal(attributes.getZ(vertex), texture.repeat.y);
+  const clone = material.clone();
+  clone.map = texture;
+  return [clone.toJSON(), cacheKey.replace(/:unit-texture-array$/, '')];
+}
 function triangles(drawParts) {
   const buckets = new Map();
   for (const { mesh, material, color, matrix, begin, end } of drawParts) {
     const geometry = mesh.geometry;
     const normalMatrix = new THREE.Matrix3().getNormalMatrix(matrix);
-    const properties = material.toJSON(); delete properties.uuid; delete properties.metadata; delete properties.name;
+    const [properties, cacheKey] = unitMaterialProperties(material, geometry, begin);
+    delete properties.uuid; delete properties.metadata; delete properties.name;
     if (color && material.color) properties.color = material.color.clone().multiply(color).getHex();
-    const key = `${JSON.stringify(properties)}:${material.customProgramCacheKey()}:${mesh.castShadow}:${mesh.receiveShadow}:${mesh.renderOrder}`;
+    const key = `${JSON.stringify(properties)}:${cacheKey}:${mesh.castShadow}:${mesh.receiveShadow}:${mesh.renderOrder}`;
     const list = buckets.get(key) ?? []; buckets.set(key, list);
     for (let i = begin; i < end; i += 3) {
       const triangle = [];
@@ -158,20 +193,21 @@ function drawCount(scene, respectLayers) {
 }
 
 let scene = await draw(true);
-let rig = assertPoseParity(scene, '45 idle peasants');
+let rig = assertPoseParity(scene, '50 idle peasants');
 function sceneStats(scene) {
   let objects = 0, meshes = 0;
   scene.traverse(node => { objects++; if (node.isMesh) meshes++; });
   return { objects, meshes, callbacks: state.getState().internal.subscribers.length };
 }
-console.log(JSON.stringify({ idlePopulation: 45, ...sceneStats(scene) }));
+console.log(JSON.stringify({ idlePopulation: units.length, ...sceneStats(scene) }));
 const before = drawCount(rig, false), after = drawCount(scene, true);
 assert.ok(after < before * 0.45, 'Shared unit parts remove more than half of original draw calls');
-console.log(JSON.stringify({ peasants: 45, originalDraws: before, batchedDraws: after, mode: process.env.TEST_UNIT_MULTI_DRAW === '1' ? 'multi-draw' : 'instancing fallback', excludes: 'buildings, terrain, shadow-map passes and DOM' }));
+if (process.env.TEST_UNIT_MULTI_DRAW === '1') assert.ok(after <= 12, 'Appearance textures stay in shared multi-draw groups with 50 visible residents');
+console.log(JSON.stringify({ peasants: units.length, originalDraws: before, batchedDraws: after, mode: process.env.TEST_UNIT_MULTI_DRAW === '1' ? 'multi-draw' : 'instancing fallback', excludes: 'buildings, terrain, shadow-map passes and DOM' }));
 const visibleShadows = [...new Set(parts(scene, true).filter(part => part.material === groundShadowMaterial).map(part => part.mesh))];
-assert.equal(visibleShadows.length, 1, 'All 45 peasant ground shadows use one draw group');
+assert.equal(visibleShadows.length, 1, 'All peasant ground shadows use one draw group');
 assert.equal(visibleShadows[0].renderOrder, GROUND_SHADOW_RENDER_ORDER, 'Ground shadows precede transparent rings and airborne effects');
-assert.equal(parts(scene, true).filter(part => part.material === groundShadowMaterial).length, 45, 'All 45 original shadow circles remain');
+assert.equal(parts(scene, true).filter(part => part.material === groundShadowMaterial).length, units.length, 'All original shadow circles remain');
 if (process.env.PROFILE_MATERIALS === '1') {
   const meshes = [...new Set(parts(scene, true).map(part => part.mesh))];
   const groups = new Map();
@@ -192,10 +228,10 @@ await draw(true);
 assert.deepEqual(scene.children.find(group => !group.__r3f).children.map(mesh => mesh.uuid), batchIds, 'Unchanged React revisions reuse buffers');
 
 if (process.env.TEST_UNIT_SCALING === '1') {
-  const distant = Array.from({ length: 195 }, (_, i) => ({ id: `distant-${i}`, characterClass: 'peasant', position: [2000 + i * 2, 0, 2000], path: [] }));
+  const distant = Array.from({ length: 190 }, (_, i) => ({ id: `distant-${i}`, characterClass: 'peasant', position: [2000 + i * 2, 0, 2000], path: [] }));
   distant.forEach(unit => characterEntities.add(unit));
   await draw(); scene = await draw();
-  assertPoseParity(scene, '240 residents with 45 near the camera');
+  assertPoseParity(scene, '240 residents with 50 near the camera');
   globalThis.__unitTestState.time.isPaused = false; await draw(true);
   prepareNativeDraws = true;
   const timings = [];
@@ -206,7 +242,7 @@ if (process.env.TEST_UNIT_SCALING === '1') {
     });
     timings.push((performance.now() - started) / 600);
   }
-  console.log(JSON.stringify({ scalingPopulation: 240, visibleResidents: 45, ...sceneStats(scene), cpuOnlyFrameMs: timings, excludes: 'GPU, browser layout and full game simulation' }));
+  console.log(JSON.stringify({ scalingPopulation: 240, visibleResidents: units.length, ...sceneStats(scene), cpuOnlyFrameMs: timings, excludes: 'GPU, browser layout and full game simulation' }));
   prepareNativeDraws = false;
   distant.forEach(unit => characterEntities.delete(unit));
   await draw(); scene = await draw();
@@ -281,7 +317,6 @@ window.__lastCameraTarget = [1000, 1000]; scene = await draw();
 assert.equal(drawCount(scene, true), 0, 'Camera distance hides all instance sources');
 window.__lastCameraTarget = [16, 16]; scene = await draw(); assertPoseParity(scene, 'Camera return');
 
-// Mutating equipment in the ECS must mount/remove models without a parent render.
 const unequippedStats = sceneStats(scene);
 const companionGeometries = new Set();
 let companionGeometryDisposals = 0;
@@ -353,7 +388,6 @@ assertPoseParity(state.getState().scene, 'StrictMode remount');
 await React.act(async () => strictRoot.unmount());
 assert.equal(state.getState().scene.children.length, 0, 'StrictMode cleanup removes all batches');
 
-// Frozen leaf transforms still follow animations and refresh on a React commit.
 const staticRef = React.createRef();
 function StaticMeshFixture({ x, angle }) {
   useStaticUnitMeshMatrices(staticRef);
@@ -424,7 +458,6 @@ assert.notStrictEqual(getColorBatchMaterial(mappedRed), getColorBatchMaterial(ma
 assert.notStrictEqual(getColorBatchMaterial(mappedRed), getColorBatchMaterial(mappedRough), 'Different shading retains separate batches');
 assert.strictEqual(getColorBatchMaterial(mappedRed).map, sharedMap, 'Shared base retains the original texture');
 
-// Native instance colors must survive material replacement and buffer reuse.
 for (const Batcher of [AnimatedMeshBatches, BuildingMeshBatches]) {
   const root = new THREE.Group(), fixture = new THREE.Scene(); fixture.add(root);
   const red = new THREE.MeshStandardMaterial({ color: '#b4513a', roughness: .85 });
@@ -453,7 +486,6 @@ for (const Batcher of [AnimatedMeshBatches, BuildingMeshBatches]) {
   batches.dispose();
 }
 
-// Fallback instancing sorts just the owned ground-shadow pass back to front.
 const shadowScene = new THREE.Scene(), shadowRoot = new THREE.Group(); shadowScene.add(shadowRoot);
 const circle = new THREE.CircleGeometry(.26, 8);
 const circles = [1, 3, 2].map(z => {

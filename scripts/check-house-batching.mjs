@@ -294,9 +294,18 @@ foliageGrid.tiles[20][10] = { terrain: 'stone', height: 0.05, foliageType: 'rock
 foliageGrid.tiles[200][10] = { terrain: 'stone', height: 0.05, foliageType: 'rock' };
 Object.assign(globalThis.__houseTestState, { resourceDeposits: [], foliageVersion: 1, activeTreeHits: [], fallingTrees: [], isStrategicView: false });
 globalThis.__houseTestState.time.season = 'Spring';
-globalThis.window.__lastCameraTarget = [16, 16];
-const foliageRoot = createRoot({ width: 100, height: 100 });
-await foliageRoot.configure({ gl: renderer, frameloop: 'never', dpr: 1, size: { width: 100, height: 100, top: 0, left: 0 } });
+const foliageCamera = new THREE.OrthographicCamera(-720, 720, 450, -450, -500, 3000);
+function aimFoliageCamera(x, z, zoom = 38) {
+  globalThis.window.__lastCameraTarget = [x, z];
+  globalThis.window.__lastCameraZoom = zoom;
+  foliageCamera.position.set(x + 240, 288, z + 240);
+  foliageCamera.lookAt(x, 0, z);
+  foliageCamera.zoom = zoom;
+  foliageCamera.updateProjectionMatrix();
+}
+aimFoliageCamera(16, 16);
+const foliageRoot = createRoot({ width: 1440, height: 900 });
+await foliageRoot.configure({ gl: renderer, camera: foliageCamera, frameloop: 'never', dpr: 1, size: { width: 1440, height: 900, top: 0, left: 0 } });
 async function renderFoliage(timestamp) {
   await React.act(async () => { state = foliageRoot.render(React.createElement(FoliageRenderer, { grid: foliageGrid })); });
   advance(timestamp, false, state.getState());
@@ -313,10 +322,10 @@ foliageGrid.dirtyFoliageBuckets.add(12);
 globalThis.__houseTestState.foliageVersion++;
 foliageMeshes = await renderFoliage(11);
 assert.deepEqual(foliageMeshes.map(mesh => mesh.instanceMatrix.version), versionsBeforeFarChange, 'Distant foliage change causes no visible-buffer uploads');
-globalThis.window.__lastCameraTarget = [208, 16];
+aimFoliageCamera(208, 16);
 advance(12, false, state.getState());
 assert.equal(rockMesh.count, 0, 'Moving to changed distant area uses its refreshed bucket');
-globalThis.window.__lastCameraTarget = [16, 16];
+aimFoliageCamera(16, 16);
 advance(13, false, state.getState());
 assert.equal(rockMesh.count, 1, 'Returning camera restores existing near foliage');
 foliageGrid.tiles[20][10].foliageType = 'bush';
@@ -335,15 +344,14 @@ await renderFoliage(16);
 assert.equal(rockMesh.count, 1, 'World regeneration uploads fresh buckets even with unchanged camera bounds');
 assert.equal(bareBushMesh.count, 0);
 globalThis.__houseTestState.isStrategicView = true;
-globalThis.window.__lastCameraZoom = 10;
+aimFoliageCamera(16, 16, 10);
 await renderFoliage(17);
-globalThis.window.__lastCameraTarget = [208, 16];
-globalThis.window.__lastCameraZoom = 16;
+aimFoliageCamera(208, 16, 16);
 advance(18, false, state.getState());
 assert.equal(rockMesh.count, 0, 'Foliage prepares the destination while the main map is hidden');
 const preparedVersions = foliageMeshes.map(mesh => mesh.instanceMatrix.version);
 globalThis.__houseTestState.isStrategicView = false;
-globalThis.window.__lastCameraZoom = 18.1;
+aimFoliageCamera(208, 16, 18.1);
 await renderFoliage(19);
 assert.deepEqual(foliageMeshes.map(mesh => mesh.instanceMatrix.version), preparedVersions, 'Strategic exit reuses prepared foliage buffers');
 await React.act(async () => { foliageRoot.unmount(); });
@@ -439,9 +447,10 @@ await React.act(async () => { transitionRoot.unmount(); });
 console.log('Map transitions: five round trips retain meshes, geometry and materials; hidden animations/matrices pause; deferred shadows and prepared foliage passed.');
 
 const { HouseMultiDrawBatches } = await import('../src/components/canvas/buildings/HouseMultiDrawBatches.ts');
+const { getColorBatchMaterial, getPackedBatchSurface } = await import('../src/components/canvas/performance/colorBatchMaterials.ts');
 const staticHouses = new HouseMultiDrawBatches();
 staticHouses.sync(batches, false); staticHouses.update(undefined, 38);
-assert.equal(staticHouses.group.children.length, 20, '100 houses share material draws across four spatial chunks');
+assert.ok(staticHouses.group.children.length < 20, '100 houses share compatible materials across four spatial chunks');
 assert.ok(staticHouses.group.children.every(mesh => mesh.sortObjects === mesh.material.transparent), 'Only transparent house batches need instance depth sorting');
 const dayHouseBuffers = staticHouses.group.children.map(mesh => [mesh.uuid, mesh._matricesTexture, mesh._indirectTexture, mesh.material]);
 staticHouses.setNight(true);
@@ -488,7 +497,8 @@ function renderParts(scene, original = false) {
         if (!instance.active || !instance.visible) return;
         const range = mesh.getGeometryRangeAt(instance.geometryIndex);
         const matrix = new THREE.Matrix4(); mesh.getMatrixAt(id, matrix); matrix.premultiply(mesh.matrixWorld);
-        result.push({ mesh, matrix, material: mesh.material, begin: range.indexStart, end: range.indexStart + range.indexCount });
+        const color = mesh._colorsTexture ? mesh.getColorAt(id, new THREE.Vector4()) : undefined;
+        result.push({ mesh, matrix, material: mesh.material, color, begin: range.indexStart, end: range.indexStart + range.indexCount });
       });
       return;
     }
@@ -507,9 +517,12 @@ function renderParts(scene, original = false) {
 }
 function worldTriangles(parts) {
   const buckets = new Map();
-  for (const { mesh, matrix, material, begin, end } of parts) {
+  for (const { mesh, matrix, material, color, begin, end } of parts) {
     const geometry = mesh.geometry, normalMatrix = new THREE.Matrix3().getNormalMatrix(matrix);
-    const key = `${material.uuid}:${mesh.castShadow}:${mesh.receiveShadow}`;
+    const shared = getColorBatchMaterial(material);
+    const effectiveColor = color ?? (shared ? new THREE.Vector4(material.color.r, material.color.g, material.color.b, getPackedBatchSurface(material)) : null);
+    const colorKey = effectiveColor ? `:${effectiveColor.x.toFixed(5)},${effectiveColor.y.toFixed(5)},${effectiveColor.z.toFixed(5)},${effectiveColor.w}` : '';
+    const key = `${shared?.uuid ?? material.uuid}:${mesh.castShadow}:${mesh.receiveShadow}${colorKey}`;
     const list = buckets.get(key) ?? []; buckets.set(key, list);
     for (let i = begin; i < end; i += 3) {
       const triangle = [];
