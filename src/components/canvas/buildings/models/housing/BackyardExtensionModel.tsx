@@ -1,12 +1,11 @@
 import { useMemo, useRef } from 'react';
-import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { SHARED_BUILDING_MATS } from '../../buildingMaterials';
 import { isObjectEffectivelyVisible } from '../../common/BuildingPrimitives';
 import { optimizePointLightMaterial } from '../../../performance/pointLightRange';
-import { registerColorBatchMaterial } from '../../../performance/colorBatchMaterials';
-import { useGameStore } from '../../../../../store/useGameStore';
+import { registerSurfaceBatchMaterial } from '../../../performance/colorBatchMaterials';
+import { useSceneAnimation } from '../../../performance/sceneAnimations';
 import type { BackyardExtensionType } from '../../../../../types/game';
 
 type Vec = [number, number, number];
@@ -24,7 +23,7 @@ const mats = {
 for (const material of Object.values(mats)) {
   if (material instanceof THREE.MeshStandardMaterial) {
     optimizePointLightMaterial(material);
-    registerColorBatchMaterial(material);
+    registerSurfaceBatchMaterial(material);
   }
 }
 type Mat = keyof typeof mats;
@@ -39,8 +38,8 @@ function builder() {
   };
   const box = (mat: Mat, size: Vec, pos: Vec, rotation?: Vec) => add(mat, new THREE.BoxGeometry(...size), pos, rotation);
   const cylinder = (mat: Mat, top: number, bottom: number, height: number, pos: Vec, rotation?: Vec, open = false) =>
-    add(mat, new THREE.CylinderGeometry(top, bottom, height, 12, 1, open), pos, rotation);
-  const ball = (mat: Mat, size: Vec, pos: Vec) => add(mat, new THREE.SphereGeometry(1, 8, 6).scale(...size), pos);
+    add(mat, new THREE.CylinderGeometry(top, bottom, height, 7, 1, open), pos, rotation);
+  const ball = (mat: Mat, size: Vec, pos: Vec) => add(mat, new THREE.SphereGeometry(1, 5, 4).scale(...size), pos);
   const beam = (mat: Mat, a: Vec, b: Vec, width: number) => {
     const start = new THREE.Vector3(...a), end = new THREE.Vector3(...b), direction = end.clone().sub(start);
     const geo = new THREE.BoxGeometry(width, direction.length(), width);
@@ -48,7 +47,7 @@ function builder() {
     add(mat, geo, start.add(end).multiplyScalar(0.5).toArray() as Vec);
   };
   const ring = (mat: Mat, radius: number, thickness: number, pos: Vec, rotation: Vec = [Math.PI / 2, 0, 0]) =>
-    add(mat, new THREE.TorusGeometry(radius, thickness, 4, 12), pos, rotation);
+    add(mat, new THREE.TorusGeometry(radius, thickness, 4, 8), pos, rotation);
   const finish = (): Part[] => [...groups].map(([mat, geos]) => ({ geometry: mergeGeometries(geos)!, material: mats[mat] }));
   return { add, box, cylinder, ball, beam, ring, finish };
 }
@@ -299,16 +298,27 @@ export function getBackyardAnimalPose(index: number, time: number, target: Anima
   return target;
 }
 
+const _animalWorldPos = new THREE.Vector3();
+
 function YardAnimal({ kind, index }: { kind: 'chicken' | 'goat'; index: number }) {
   const root = useRef<THREE.Group>(null), body = useRef<THREE.Group>(null);
   const legs = useRef<(THREE.Group | null)[]>([]), elapsed = useRef(index * 1.7);
+  const cachedWorld = useRef<[number, number] | null>(null);
   const initial = useMemo(() => getBackyardAnimalPose(index, index * 1.7), [index]);
   const pose = useMemo(() => ({ ...initial }), [initial]);
-  useFrame((_, delta) => {
-    if (!root.current || !isObjectEffectivelyVisible(root.current)) return;
-    const time = useGameStore.getState().time;
-    if (time.isPaused || time.speedMultiplier === 0) return;
-    elapsed.current += Math.min(delta, 0.10) * Math.min(time.speedMultiplier, 3);
+  useSceneAnimation((frame) => {
+    if (!root.current || frame.isStrategicView || frame.isPaused || frame.speedMultiplier === 0 || frame.zoom < 20) return;
+    if (!isObjectEffectivelyVisible(root.current)) return;
+    if (frame.camTarget) {
+      if (!cachedWorld.current) {
+        root.current.getWorldPosition(_animalWorldPos);
+        cachedWorld.current = [_animalWorldPos.x, _animalWorldPos.z];
+      }
+      const dx = cachedWorld.current[0] - frame.camTarget[0];
+      const dz = cachedWorld.current[1] - frame.camTarget[1];
+      if (dx * dx + dz * dz > 30 * 30) return;
+    }
+    elapsed.current += Math.min(frame.delta, 0.10) * Math.min(frame.speedMultiplier, 3);
     const next = getBackyardAnimalPose(index, elapsed.current, pose);
     root.current.position.set(next.x, next.bob, next.z);
     root.current.rotation.y = next.angle;
@@ -317,7 +327,7 @@ function YardAnimal({ kind, index }: { kind: 'chicken' | 'goat'; index: number }
       const leg = legs.current[i];
       if (leg) leg.rotation.x = next.stride * (i % 2 === 0 ? 1 : -1);
     }
-  });
+  }, [index, pose]);
   const legPositions: Vec[] = kind === 'chicken' ? [[-0.035, 0.08, 0], [0.035, 0.08, 0]] :
     [[-0.07, 0.17, -0.12], [0.07, 0.17, -0.12], [-0.07, 0.17, 0.12], [0.07, 0.17, 0.12]];
   const legLength = kind === 'chicken' ? 0.065 : 0.16;

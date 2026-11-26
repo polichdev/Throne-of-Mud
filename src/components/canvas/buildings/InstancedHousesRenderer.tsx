@@ -12,12 +12,13 @@ import type { StaticMeshPart } from './staticMeshParts';
 import { getPeasantHouseExteriorParts, getPeasantHouseExteriorMaterial, getPeasantBackyardParts, PeasantHouseEffects } from './models/housing/PeasantHouseModel';
 import { getHouseWorldMatrix } from './houseTransforms';
 import { HouseMultiDrawBatches } from './HouseMultiDrawBatches';
+import { SceneAnimationDriver } from '../performance/sceneAnimations';
 export { getHouseWorldMatrix } from './houseTransforms';
 
 const CHUNK_SIZE = 32;
 const COLLIDER_GEOMETRY = new THREE.BoxGeometry(1, 1, 1);
 const COLLIDER_MATERIAL = new THREE.MeshBasicMaterial({ visible: false });
-const NO_RAYCAST = () => {};
+const skipVisualRaycast = () => false;
 
 export interface HouseBatch {
   key: string;
@@ -81,7 +82,7 @@ function InstancePart({ part, matrices, isNight }: { part: StaticMeshPart; matri
   }, [matrices]);
   return <instancedMesh key={matrices.length} ref={ref} args={[part.geometry, part.material, matrices.length]}
     material={getPeasantHouseExteriorMaterial(part.material, isNight)}
-    castShadow={part.castShadow} receiveShadow={part.receiveShadow} matrixAutoUpdate={false} raycast={NO_RAYCAST} />;
+    castShadow={part.castShadow} receiveShadow={part.receiveShadow} matrixAutoUpdate={false} raycast={skipVisualRaycast} />;
 }
 
 function HouseBatchMeshes({ batch, isNight, onSelect }: { batch: HouseBatch; isNight: boolean; onSelect: (id: string) => void }) {
@@ -171,12 +172,12 @@ function HouseEffects({ buildings }: { buildings: GameEntity[] }) {
       group.visible = (matrix[12] - target[0]) ** 2 + (matrix[14] - target[1]) ** 2 < distanceSquared;
     }
   });
-  return <>{buildings.map(building => <group key={building.id} name="house-effects" ref={group => {
+  return <group raycast={skipVisualRaycast}>{buildings.map(building => <group key={building.id} name="house-effects" ref={group => {
     if (group) groups.current.set(building.id, group);
     else groups.current.delete(building.id);
   }} matrix={getHouseWorldMatrix(building)} matrixAutoUpdate={false}>
     <PeasantHouseEffects buildingId={building.id} tier={building.houseTier || 1} backyard={building.backyardExtension || 'none'} />
-  </group>)}</>;
+  </group>)}</group>;
 }
 
 export function InstancedHousesRenderer({ buildings, onSelect }: { buildings: GameEntity[]; onSelect: (id: string) => void }) {
@@ -186,6 +187,7 @@ export function InstancedHousesRenderer({ buildings, onSelect }: { buildings: Ga
   const batches = useMemo(() => batchCache.get(buildings), [buildings, batchCache]);
   const isNight = useGameStore(state => (state.time?.hour ?? 12) >= 20 || (state.time?.hour ?? 12) < 6);
   return <group>
+    <SceneAnimationDriver />
     {multiDraw ? <HouseMultiDrawRenderer batches={batches} isNight={isNight} onSelect={onSelect} />
       : batches.map(batch => <HouseBatchMeshes key={batch.key} batch={batch} isNight={isNight} onSelect={onSelect} />)}
     <HouseEffects buildings={buildings} />

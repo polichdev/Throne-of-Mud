@@ -1,14 +1,27 @@
-import { DEFAULT_CAMERA_ZOOM } from '../../../../constants/camera';
 import { useRef, useMemo } from 'react';
-import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { characterEntities } from '../../../../engine/ecs/world';
 import { SHARED_BUILDING_MATS } from '../buildingMaterials';
-import { useGameStore } from '../../../../store/useGameStore';
+import { useSceneAnimation } from '../../performance/sceneAnimations';
 import { ResidentialSmokeState } from '../residentialSmoke';
 
 const residentialSmokeState = new ResidentialSmokeState();
+
+function hasNearbyCharacterAtDoor(dx: number, dz: number, charRange: number, wpRange: number): boolean {
+  for (const char of characterEntities) {
+    if (!char.position || !char.path || char.path.length === 0) continue;
+    const dist = Math.hypot(char.position[0] - dx, char.position[2] - dz);
+    if (dist > charRange) continue;
+    if (dist < charRange * 0.35) return true;
+    const checkSteps = Math.min(3, char.path.length);
+    for (let i = 0; i < checkSteps; i++) {
+      const wp = char.path[i];
+      if (Math.hypot(wp[0] + 0.5 - dx, wp[1] + 0.5 - dz) < wpRange) return true;
+    }
+  }
+  return false;
+}
 
 export function isObjectEffectivelyVisible(obj: THREE.Object3D | null): boolean {
   let curr = obj;
@@ -119,11 +132,10 @@ export function MedievalDoor({
   const isNearRef = useRef(false);
   const doorHash = useMemo(() => Math.abs(Math.round((position[0] * 11 + position[2] * 19) % 30)), [position]);
 
-  useFrame((_, delta) => {
+  useSceneAnimation((frame) => {
     if (!rootRef.current || !leftHingeRef.current) return;
     if (!isObjectEffectivelyVisible(rootRef.current)) return;
-    const currentZoom = (window as any).__lastCameraZoom ?? DEFAULT_CAMERA_ZOOM;
-    if (currentZoom < 42) {
+    if (frame.isStrategicView || frame.zoom < 42) {
       if (leftHingeRef.current.rotation.y !== 0) leftHingeRef.current.rotation.y = 0;
       if (rightHingeRef.current && rightHingeRef.current.rotation.y !== 0) rightHingeRef.current.rotation.y = 0;
       isNearRef.current = false;
@@ -132,7 +144,7 @@ export function MedievalDoor({
 
     frameCount.current++;
     if ((frameCount.current + doorHash) % 30 === 0) {
-      const camTarget = (window as any).__lastCameraTarget;
+      const camTarget = frame.camTarget;
       if (!cachedPos.current) {
         rootRef.current.getWorldPosition(worldPos);
         cachedPos.current = [worldPos.x, worldPos.z];
@@ -143,28 +155,7 @@ export function MedievalDoor({
       if (camTarget && (dx - camTarget[0]) ** 2 + (dz - camTarget[1]) ** 2 > 30 * 30) {
         isNearRef.current = false;
       } else {
-        let isNear = false;
-        for (const char of characterEntities) {
-          if (!char.position || !char.path || char.path.length === 0) continue;
-          const dist = Math.hypot(char.position[0] - dx, char.position[2] - dz);
-          if (dist > 1.35) continue;
-
-          let pathPassesDoor = false;
-          const checkSteps = Math.min(3, char.path.length);
-          for (let i = 0; i < checkSteps; i++) {
-            const wp = char.path[i];
-            if (Math.hypot(wp[0] + 0.5 - dx, wp[1] + 0.5 - dz) < 0.95) {
-              pathPassesDoor = true;
-              break;
-            }
-          }
-
-          if (pathPassesDoor || dist < 0.45) {
-            isNear = true;
-            break;
-          }
-        }
-        isNearRef.current = isNear;
+        isNearRef.current = hasNearbyCharacterAtDoor(dx, dz, 1.35, 0.95);
       }
     }
 
@@ -178,17 +169,17 @@ export function MedievalDoor({
     leftHingeRef.current.rotation.y = THREE.MathUtils.lerp(
       leftHingeRef.current.rotation.y,
       openAngle,
-      Math.min(1.0, (delta || 0.016) * 7.0)
+      Math.min(1.0, (frame.delta || 0.016) * 7.0)
     );
 
     if (rightHingeRef.current) {
       rightHingeRef.current.rotation.y = THREE.MathUtils.lerp(
         rightHingeRef.current.rotation.y,
         isNearRef.current ? 1.45 : 0,
-        Math.min(1.0, (delta || 0.016) * 7.0)
+        Math.min(1.0, (frame.delta || 0.016) * 7.0)
       );
     }
-  });
+  }, [doorHash]);
 
   const { sillGeo, jambsGeo, singleDoorGeo, doubleLeftDoorGeo, doubleRightDoorGeo, canopyRoofGeo } = useMemo(() => {
     const sGeo = new THREE.BoxGeometry(width + 0.32, 0.08, 0.28).translate(0, -0.04, 0.08);
@@ -210,19 +201,19 @@ export function MedievalDoor({
     const sLeaf = new THREE.BoxGeometry(width, height, 0.045).translate(width / 2, height / 2, 0);
     const s1 = new THREE.BoxGeometry(width * 0.65, 0.035, 0.015).translate(width * 0.35, height * 0.75, 0.028);
     const s2 = new THREE.BoxGeometry(width * 0.65, 0.035, 0.015).translate(width * 0.35, height * 0.25, 0.028);
-    const ring = new THREE.TorusGeometry(0.035, 0.008, 6, 12).translate(width - 0.09, height * 0.5, 0.035);
+    const ring = new THREE.TorusGeometry(0.035, 0.008, 4, 8).translate(width - 0.09, height * 0.5, 0.035);
     const singleMerged = mergeGeometries([sLeaf, s1, s2, ring]) || sLeaf;
 
     const dlLeaf = new THREE.BoxGeometry(width / 2, height, 0.04).translate(width / 4, height / 2, 0);
     const dl1 = new THREE.BoxGeometry(width * 0.42, 0.035, 0.015).translate(width / 4, height * 0.75, 0.025);
     const dl2 = new THREE.BoxGeometry(width * 0.42, 0.035, 0.015).translate(width / 4, height * 0.25, 0.025);
-    const dlRing = new THREE.TorusGeometry(0.03, 0.008, 6, 12).translate(width / 2 - 0.06, height * 0.5, 0.03);
+    const dlRing = new THREE.TorusGeometry(0.03, 0.008, 4, 8).translate(width / 2 - 0.06, height * 0.5, 0.03);
     const doubleLeftMerged = mergeGeometries([dlLeaf, dl1, dl2, dlRing]) || dlLeaf;
 
     const drLeaf = new THREE.BoxGeometry(width / 2, height, 0.04).translate(-width / 4, height / 2, 0);
     const dr1 = new THREE.BoxGeometry(width * 0.42, 0.035, 0.015).translate(-width / 4, height * 0.75, 0.025);
     const dr2 = new THREE.BoxGeometry(width * 0.42, 0.035, 0.015).translate(-width / 4, height * 0.25, 0.025);
-    const drRing = new THREE.TorusGeometry(0.03, 0.008, 6, 12).translate(-width / 2 + 0.06, height * 0.5, 0.03);
+    const drRing = new THREE.TorusGeometry(0.03, 0.008, 4, 8).translate(-width / 2 + 0.06, height * 0.5, 0.03);
     const doubleRightMerged = mergeGeometries([drLeaf, dr1, dr2, drRing]) || drLeaf;
 
     let cRoof: THREE.BufferGeometry | null = null;
@@ -413,12 +404,12 @@ export function TimberBarrel({
 }
 
 const smokeClumpGeometry = (() => {
-  const g1 = new THREE.IcosahedronGeometry(0.24, 1);
-  const g2 = new THREE.IcosahedronGeometry(0.18, 1);
+  const g1 = new THREE.IcosahedronGeometry(0.24, 0);
+  const g2 = new THREE.IcosahedronGeometry(0.18, 0);
   g2.translate(-0.11, 0.04, 0.07);
-  const g3 = new THREE.IcosahedronGeometry(0.19, 1);
+  const g3 = new THREE.IcosahedronGeometry(0.19, 0);
   g3.translate(0.12, -0.03, -0.05);
-  const g4 = new THREE.IcosahedronGeometry(0.16, 1);
+  const g4 = new THREE.IcosahedronGeometry(0.16, 0);
   g4.translate(0.02, 0.12, 0.08);
 
   const geos = [g1, g2, g3, g4];
@@ -454,15 +445,10 @@ export function ChimneySmoke({
   const cachedPos = useRef<[number, number] | null>(null);
   const wasEnabled = useRef(false);
 
-  useFrame(({ clock }) => {
+  useSceneAnimation((frame) => {
     if (!groupRef.current || !puffsRef.current) return;
     if (groupRef.current.parent && !isObjectEffectivelyVisible(groupRef.current.parent)) return;
-    const currentZoom = (window as any).__lastCameraZoom ?? DEFAULT_CAMERA_ZOOM;
-    const state = useGameStore.getState();
-    const hasSmoke = residentialBuildingId === undefined || residentialSmokeState.hasSleepingResident(
-      residentialBuildingId, Math.floor(clock.elapsedTime * 10), state.time?.hour ?? 12, characterEntities,
-    );
-    if (!hasSmoke || state.isStrategicView || currentZoom <= 18.5) {
+    if (frame.isStrategicView || frame.zoom <= 18.5) {
       if (groupRef.current.visible) groupRef.current.visible = false;
       wasEnabled.current = false;
       return;
@@ -471,23 +457,34 @@ export function ChimneySmoke({
     frameCount.current++;
 
     if (!wasEnabled.current || frameCount.current % 30 === 0) {
-      wasEnabled.current = true;
-      const camTarget = (window as any).__lastCameraTarget as [number, number] | undefined;
+      const camTarget = frame.camTarget;
+      let inRange = true;
       if (camTarget) {
         if (!cachedPos.current) {
           groupRef.current.getWorldPosition(worldPos);
           cachedPos.current = [worldPos.x, worldPos.z];
         }
         const distSq = (cachedPos.current[0] - camTarget[0]) ** 2 + (cachedPos.current[1] - camTarget[1]) ** 2;
-        groupRef.current.visible = distSq < 26 * 26;
-      } else groupRef.current.visible = true;
+        inRange = distSq < 26 * 26;
+      }
+      if (!inRange) {
+        if (groupRef.current.visible) groupRef.current.visible = false;
+        wasEnabled.current = false;
+        return;
+      }
+      const hasSmoke = residentialBuildingId === undefined || residentialSmokeState.hasSleepingResident(
+        residentialBuildingId, Math.floor(frame.elapsedTime * 10), frame.hour, characterEntities,
+      );
+      wasEnabled.current = hasSmoke;
+      groupRef.current.visible = hasSmoke;
+      if (!hasSmoke) return;
     }
 
     if (!groupRef.current.visible) return;
 
     if (frameCount.current % 2 !== 0) return;
 
-    const t = clock.getElapsedTime();
+    const t = frame.elapsedTime;
     const count = 2;
     for (let i = 0; i < count; i++) {
       const puff = puffTransform;
@@ -507,22 +504,17 @@ export function ChimneySmoke({
         windZ + Math.sin(angle) * dispersion + driftTurbulenceZ
       );
 
-      const s = 0.28 + Math.pow(prog, 0.7) * 1.1;
+      let s = 0.28 + Math.pow(prog, 0.7) * 1.1;
+      if (prog < 0.12) s *= prog / 0.12;
+      else if (prog > 0.72) s *= Math.max(0.01, (1.0 - prog) / 0.28);
       puff.scale.set(s, s * 1.06, s);
       puff.rotation.set(t * 0.25 + i * 1.1, t * 0.2 + i * 0.9, t * 0.18 + i * 1.4);
 
-      let opacity = 0.42;
-      if (prog < 0.12) {
-        opacity = (prog / 0.12) * 0.42;
-      } else if (prog > 0.35) {
-        opacity = 0.42 * Math.pow((1.0 - prog) / 0.65, 1.4);
-      }
-      mats.smokeWhite.opacity = Math.max(0, opacity);
       puff.updateMatrix();
       puffsRef.current.setMatrixAt(i, puff.matrix);
     }
     puffsRef.current.instanceMatrix.needsUpdate = true;
-  });
+  }, [residentialBuildingId, puffTransform, worldPos]);
 
   return (
     <group ref={groupRef} position={position} visible={false}>
@@ -564,18 +556,18 @@ export function DetailedChimney({
     const sootGeos: THREE.BufferGeometry[] = [];
 
     if (potCount === 2) {
-      const p1 = new THREE.CylinderGeometry(0.09, 0.11, 0.28, 12).translate(-width * 0.22, potY, 0);
-      const p2 = new THREE.CylinderGeometry(0.09, 0.11, 0.28, 12).translate(width * 0.22, potY, 0);
-      const r1 = new THREE.TorusGeometry(0.085, 0.025, 8, 16).applyMatrix4(rimRot).translate(-width * 0.22, potY + 0.13, 0);
-      const r2 = new THREE.TorusGeometry(0.085, 0.025, 8, 16).applyMatrix4(rimRot).translate(width * 0.22, potY + 0.13, 0);
-      const s1 = new THREE.CylinderGeometry(0.065, 0.065, 0.04, 12).translate(-width * 0.22, potY + 0.12, 0);
-      const s2 = new THREE.CylinderGeometry(0.065, 0.065, 0.04, 12).translate(width * 0.22, potY + 0.12, 0);
+      const p1 = new THREE.CylinderGeometry(0.09, 0.11, 0.28, 8).translate(-width * 0.22, potY, 0);
+      const p2 = new THREE.CylinderGeometry(0.09, 0.11, 0.28, 8).translate(width * 0.22, potY, 0);
+      const r1 = new THREE.TorusGeometry(0.085, 0.025, 5, 8).applyMatrix4(rimRot).translate(-width * 0.22, potY + 0.13, 0);
+      const r2 = new THREE.TorusGeometry(0.085, 0.025, 5, 8).applyMatrix4(rimRot).translate(width * 0.22, potY + 0.13, 0);
+      const s1 = new THREE.CylinderGeometry(0.065, 0.065, 0.04, 8).translate(-width * 0.22, potY + 0.12, 0);
+      const s2 = new THREE.CylinderGeometry(0.065, 0.065, 0.04, 8).translate(width * 0.22, potY + 0.12, 0);
       geos.push(p1, p2, r1, r2);
       sootGeos.push(s1, s2);
     } else {
-      const p = new THREE.CylinderGeometry(0.11, 0.13, 0.28, 12).translate(0, potY, 0);
-      const r = new THREE.TorusGeometry(0.10, 0.028, 8, 16).applyMatrix4(rimRot).translate(0, potY + 0.13, 0);
-      const s = new THREE.CylinderGeometry(0.08, 0.08, 0.04, 12).translate(0, potY + 0.12, 0);
+      const p = new THREE.CylinderGeometry(0.11, 0.13, 0.28, 8).translate(0, potY, 0);
+      const r = new THREE.TorusGeometry(0.10, 0.028, 5, 8).applyMatrix4(rimRot).translate(0, potY + 0.13, 0);
+      const s = new THREE.CylinderGeometry(0.08, 0.08, 0.04, 8).translate(0, potY + 0.12, 0);
       geos.push(p, r);
       sootGeos.push(s);
     }
@@ -707,15 +699,14 @@ export function GothicPortal({
   const isNearRef = useRef(false);
   const doorHash = useMemo(() => Math.abs(Math.round((position[0] * 13 + position[2] * 23) % 30)), [position]);
 
-  useFrame((_, delta) => {
+  useSceneAnimation((frame) => {
     if (!rootRef.current || !leftHingeRef.current || !rightHingeRef.current) return;
     if (!isObjectEffectivelyVisible(rootRef.current)) return;
-    const currentZoom = (window as any).__lastCameraZoom ?? DEFAULT_CAMERA_ZOOM;
-    if (currentZoom < 26) return;
+    if (frame.isStrategicView || frame.zoom < 26) return;
 
     frameCount.current++;
     if ((frameCount.current + doorHash) % 30 === 0) {
-      const camTarget = (window as any).__lastCameraTarget;
+      const camTarget = frame.camTarget;
       if (!cachedPos.current) {
         rootRef.current.getWorldPosition(worldPos);
         cachedPos.current = [worldPos.x, worldPos.z];
@@ -726,28 +717,7 @@ export function GothicPortal({
       if (camTarget && (dx - camTarget[0]) ** 2 + (dz - camTarget[1]) ** 2 > 35 * 35) {
         isNearRef.current = false;
       } else {
-        let isNear = false;
-        for (const char of characterEntities) {
-          if (!char.position || !char.path || char.path.length === 0) continue;
-          const dist = Math.hypot(char.position[0] - dx, char.position[2] - dz);
-          if (dist > 1.6) continue;
-
-          let pathPassesDoor = false;
-          const checkSteps = Math.min(3, char.path.length);
-          for (let i = 0; i < checkSteps; i++) {
-            const wp = char.path[i];
-            if (Math.hypot(wp[0] + 0.5 - dx, wp[1] + 0.5 - dz) < 1.1) {
-              pathPassesDoor = true;
-              break;
-            }
-          }
-
-          if (pathPassesDoor || dist < 0.55) {
-            isNear = true;
-            break;
-          }
-        }
-        isNearRef.current = isNear;
+        isNearRef.current = hasNearbyCharacterAtDoor(dx, dz, 1.6, 1.1);
       }
     }
 
@@ -760,14 +730,14 @@ export function GothicPortal({
     leftHingeRef.current.rotation.y = THREE.MathUtils.lerp(
       leftHingeRef.current.rotation.y,
       isNearRef.current ? -1.45 : 0,
-      Math.min(1.0, (delta || 0.016) * 6.0)
+      Math.min(1.0, (frame.delta || 0.016) * 6.0)
     );
     rightHingeRef.current.rotation.y = THREE.MathUtils.lerp(
       rightHingeRef.current.rotation.y,
       isNearRef.current ? 1.45 : 0,
-      Math.min(1.0, (delta || 0.016) * 6.0)
+      Math.min(1.0, (frame.delta || 0.016) * 6.0)
     );
-  });
+  }, [doorHash]);
 
   return (
     <group ref={rootRef} position={position} rotation={rotation}>
@@ -1506,12 +1476,22 @@ export function IndoorFireplaceFire({
   const mats = SHARED_BUILDING_MATS;
   const flameRef = useRef<THREE.Group>(null);
   const lightRef = useRef<THREE.PointLight>(null);
+  const worldPos = useMemo(() => new THREE.Vector3(), []);
+  const cachedPos = useRef<[number, number] | null>(null);
 
-  useFrame(({ clock }) => {
-    if (!flameRef.current || !isLit || !isObjectEffectivelyVisible(flameRef.current)) return;
-    const currentZoom = (window as any).__lastCameraZoom ?? DEFAULT_CAMERA_ZOOM;
-    if (currentZoom <= 18.5) return;
-    const t = clock.getElapsedTime();
+  useSceneAnimation((frame) => {
+    if (!flameRef.current || !isLit || frame.isStrategicView || frame.zoom <= 18.5) return;
+    if (!isObjectEffectivelyVisible(flameRef.current)) return;
+    if (frame.camTarget) {
+      if (!cachedPos.current) {
+        flameRef.current.getWorldPosition(worldPos);
+        cachedPos.current = [worldPos.x, worldPos.z];
+      }
+      const dx = cachedPos.current[0] - frame.camTarget[0];
+      const dz = cachedPos.current[1] - frame.camTarget[1];
+      if (dx * dx + dz * dz > 26 * 26) return;
+    }
+    const t = frame.elapsedTime;
 
     const flames = flameRef.current.children;
     for (let i = 0; i < flames.length; i++) {
@@ -1530,7 +1510,7 @@ export function IndoorFireplaceFire({
     if (lightRef.current) {
       lightRef.current.intensity = 1.8 + Math.sin(t * 15) * 0.4 + Math.cos(t * 23) * 0.2;
     }
-  });
+  }, [isLit, scale, worldPos]);
 
   return (
     <group position={position} scale={[scale, scale, scale]}>

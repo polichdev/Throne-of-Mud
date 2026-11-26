@@ -3,7 +3,7 @@ import { SIMULATION } from '../../constants/simulation';
 import { RENDERING } from '../../constants/rendering';
 import { CAMERA_CLIPPING } from '../../constants/camera';
 import { Canvas, useFrame } from '@react-three/fiber';
-import { Suspense, useMemo, useState } from 'react';
+import { Suspense, useCallback, useMemo, useRef, type ReactNode } from 'react';
 import * as THREE from 'three';
 import { GridMap } from '../../engine/grid/GridMap';
 import { GameLoop } from '../../engine/time/GameLoop';
@@ -38,6 +38,7 @@ import {
 interface Props {
   grid: GridMap;
   showPerformanceMetrics: boolean;
+  children?: ReactNode;
 }
 
 function GameLoopSync({ grid }: { grid: GridMap }) {
@@ -50,17 +51,21 @@ function GameLoopSync({ grid }: { grid: GridMap }) {
   return null;
 }
 
-export function GameCanvas({ grid, showPerformanceMetrics }: Props) {
-  const [worldInteractive, setWorldInteractive] = useState(false);
+export function GameCanvas({ grid, showPerformanceMetrics, children }: Props) {
+  const containerRef = useRef<HTMLDivElement>(null);
   const playerSpawnPoint = useGameStore((state) => state.playerSpawnPoint);
   const cameraFocusTarget = useGameStore((state) => state.cameraFocusTarget);
   const cameraZoomTarget = useGameStore((state) => state.cameraZoomTarget);
   const isStrategicView = useGameStore((state) => state.isStrategicView);
   const center = useMemo<[number, number]>(() => cameraFocusTarget || playerSpawnPoint || [grid.width / 2, grid.height / 2], [cameraFocusTarget, playerSpawnPoint, grid.width, grid.height]);
+  const setWorldInteractive = useCallback((interactive: boolean) => {
+    containerRef.current?.classList.toggle('cursor-world-interactive', interactive);
+  }, []);
 
   return (
     <div
-      className="w-full h-full relative z-0"
+      ref={containerRef}
+      className={`w-full h-full relative z-0 cursor-crosshair ${isStrategicView ? 'cursor-world-interactive' : ''}`}
       style={{ isolation: 'isolate' }}
       onContextMenu={(e) => {
         if (useGameStore.getState().selectedMilitiaSquadId) {
@@ -75,7 +80,7 @@ export function GameCanvas({ grid, showPerformanceMetrics }: Props) {
       }}
     >
       <Canvas
-        shadows
+        shadows="percentage"
         dpr={RENDERING.pixelRatio}
         orthographic
         camera={{
@@ -92,7 +97,7 @@ export function GameCanvas({ grid, showPerformanceMetrics }: Props) {
           toneMappingExposure: RENDERING.exposure,
           outputColorSpace: THREE.SRGBColorSpace,
         }}
-        className={`w-full h-full cursor-crosshair ${worldInteractive || isStrategicView ? 'cursor-world-interactive' : ''}`}
+        className="w-full h-full"
       >
         <color attach="background" args={[isStrategicView ? RENDERING.strategicBackground : RENDERING.background]} />
 
@@ -128,6 +133,7 @@ export function GameCanvas({ grid, showPerformanceMetrics }: Props) {
           <StablePointLights />
           <SpatialAudioListener />
           {showPerformanceMetrics && <RendererMetrics />}
+          {children}
         </Suspense>
       </Canvas>
     </div>

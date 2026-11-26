@@ -48,16 +48,25 @@ import { InstancedWallsRenderer } from './buildings/InstancedWallsRenderer';
 import { InstancedHousesRenderer } from './buildings/InstancedHousesRenderer';
 import { useHiddenGroupCulling } from './performance/hiddenGroupCulling';
 import { useBuildingMeshBatches } from './buildings/useBuildingMeshBatches';
+import { SceneAnimationDriver } from './performance/sceneAnimations';
+
+const STATIC_BUILDING_TYPES = new Set([
+  'tent', 'market', 'stockpile', 'wheat_farm', 'wooden_wall', 'wooden_gate', 'stone_wall',
+  'stonecutter', 'sawmill',
+]);
+const STATIC_BUILDING_USER_DATA = { staticBranch: true };
 
 const UNIT_BOX_GEO = new THREE.BoxGeometry(1, 1, 1);
 const SELECT_RING_GEO = new THREE.RingGeometry(0.52, 0.6, 32);
 const SELECT_RING_MAT = new THREE.MeshBasicMaterial({ color: '#fbbf24', transparent: true, opacity: 0.8, side: THREE.DoubleSide });
 const INVISIBLE_MAT = new THREE.MeshBasicMaterial({ visible: false });
+const skipVisualRaycast = () => false;
 
 interface BuildingFrameState {
   groupRef: React.RefObject<THREE.Group | null>;
   centerX: number;
   centerZ: number;
+  syncProgress?: () => void;
 }
 const _buildingFrameStates = new Map<string, BuildingFrameState>();
 let buildingFrameVersion = 0;
@@ -128,6 +137,7 @@ export function BuildingsRenderer() {
     for (let i = 0; i < states.length; i++) {
       const s = states[i];
       if (!s?.groupRef.current) continue;
+      s.syncProgress?.();
 
       if (camTarget) {
         const distSq = (s.centerX - camTarget[0]) ** 2 + (s.centerZ - camTarget[1]) ** 2;
@@ -141,6 +151,7 @@ export function BuildingsRenderer() {
 
   return (
     <group ref={buildingsRootRef} visible={!isStrategicView}>
+      <SceneAnimationDriver />
       <InstancedWallsRenderer
         woodenWalls={completedWoodenWalls}
         stoneWalls={completedStoneWalls}
@@ -202,12 +213,38 @@ function Building3D({
     return [bx + bWidth / 2, bz + bHeight / 2];
   }, [building.gridPosition, pos, width, height, building.buildingWidth, building.buildingHeight]);
 
+  const completedRef = useRef(completed);
+  completedRef.current = completed;
+  const isSelectedRef = useRef(isSelected);
+  isSelectedRef.current = isSelected;
+
   const frameStateRef = useRef<BuildingFrameState | null>(null);
   if (!frameStateRef.current) {
     frameStateRef.current = {
       groupRef,
       centerX,
       centerZ,
+      syncProgress: () => {
+        const isDone = completedRef.current;
+        if (isDone && building.isCompleted && !building.isDemolishing && !isSelectedRef.current) return;
+        if (isDone && !building.isCompleted) {
+          setCompleted(false);
+          return;
+        }
+        if (!isDone && (building.isCompleted || (building.constructionProgress || 0) >= 100)) {
+          setCompleted(true);
+          return;
+        }
+        if (building.isDemolishing && progressTextRef.current && progressBarRef.current) {
+          const curProg = Math.round(building.demolitionProgress || 0);
+          progressTextRef.current.innerText = `${curProg}%`;
+          progressBarRef.current.style.background = `conic-gradient(#f3eee2 ${curProg}%, #f3eee238 0)`;
+        } else if (!isDone && progressTextRef.current && progressBarRef.current) {
+          const curProg = Math.round(building.constructionProgress || 0);
+          progressTextRef.current.innerText = `${curProg}%`;
+          progressBarRef.current.style.background = `conic-gradient(#f3eee2 ${curProg}%, #f3eee238 0)`;
+        }
+      },
     };
   }
   frameStateRef.current.centerX = centerX;
@@ -251,30 +288,6 @@ function Building3D({
     height,
     completed,
   ]);
-
-  useFrame(() => {
-    if (completed && building.isCompleted && !building.isDemolishing && !isSelected) return;
-
-    if (completed && !building.isCompleted) {
-      setCompleted(false);
-      return;
-    }
-
-    if (!completed && (building.isCompleted || (building.constructionProgress || 0) >= 100)) {
-      setCompleted(true);
-      return;
-    }
-
-    if (building.isDemolishing && progressTextRef.current && progressBarRef.current) {
-      const curProg = Math.round(building.demolitionProgress || 0);
-      progressTextRef.current.innerText = `${curProg}%`;
-      progressBarRef.current.style.background = `conic-gradient(#f3eee2 ${curProg}%, #f3eee238 0)`;
-    } else if (!completed && progressTextRef.current && progressBarRef.current) {
-      const curProg = Math.round(building.constructionProgress || 0);
-      progressTextRef.current.innerText = `${curProg}%`;
-      progressBarRef.current.style.background = `conic-gradient(#f3eee2 ${curProg}%, #f3eee238 0)`;
-    }
-  });
 
   function renderBuildingModel() {
     switch (type) {
@@ -368,6 +381,7 @@ function Building3D({
   return (
     <group
       ref={groupRef}
+      userData={completed && !isSelected && !building.isDemolishing && type && STATIC_BUILDING_TYPES.has(type) ? STATIC_BUILDING_USER_DATA : undefined}
       position={[
         building.position ? building.position[0] : (building.gridPosition ? building.gridPosition[0] + width / 2 : pos[0]),
         posY,
@@ -375,7 +389,7 @@ function Building3D({
       ]}
       rotation={[0, rotationAngle, 0]}
     >
-      <group raycast={() => null}>
+      <group raycast={skipVisualRaycast}>
         {completed ? (
           renderBuildingModel()
         ) : (
