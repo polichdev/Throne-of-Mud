@@ -1,9 +1,8 @@
 import { getBuildingVisibilityDistance } from '../../../constants/rendering';
 import { SHARED_STATIC_MATS, SHARED_GEOS } from './unitMeshAssets';
 import { DEFAULT_CAMERA_ZOOM } from '../../../constants/camera';
-import { useRef, useState, memo, useMemo, useLayoutEffect } from 'react';
-import { useFrame } from '@react-three/fiber';
-import { Html } from '@react-three/drei';
+import { useRef, useState, memo, useMemo, useLayoutEffect, useEffect } from 'react';
+import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import { characterEntities, buildingEntities } from '../../../engine/ecs/world';
 import type { GameEntity } from '../../../engine/ecs/world';
@@ -17,6 +16,36 @@ import { useHiddenGroupCulling } from '../performance/hiddenGroupCulling';
 import { useAnimatedMeshBatches } from './useAnimatedMeshBatches';
 import { useStaticUnitMeshMatrices } from './useStaticUnitMeshMatrices';
 import { groundShadowMaterial, GROUND_SHADOW_RENDER_ORDER } from '../performance/groundShadows';
+import { DomOverlayPool } from '../performance/domOverlayPool';
+
+interface UnitSharedFrameContext {
+  selectedEntityId: string | null;
+  houseFloorView: 1 | 2;
+  camTarget: [number, number] | undefined;
+  zoom: number;
+  maxDistSq: number;
+  buildingTypeById: Map<string, string>;
+  buildingVersion: number;
+  buildingSize: number;
+}
+
+function syncBuildingTypes(ctx: UnitSharedFrameContext, buildingVersion: number): void {
+  if (ctx.buildingVersion === buildingVersion && ctx.buildingSize === buildingEntities.size) return;
+  ctx.buildingVersion = buildingVersion;
+  ctx.buildingSize = buildingEntities.size;
+  ctx.buildingTypeById.clear();
+  for (const b of buildingEntities) {
+    if (b.buildingType) ctx.buildingTypeById.set(b.id, b.buildingType);
+  }
+}
+
+function hasAnyInventoryItem(inventory: Record<string, number | undefined> | undefined): boolean {
+  if (!inventory) return false;
+  for (const key in inventory) {
+    if ((inventory[key] || 0) > 0) return true;
+  }
+  return false;
+}
 
 export function UnitsRenderer({ grid }: { grid?: GridMap }) {
   const unitsRootRef = useRef<THREE.Group>(null);
@@ -33,12 +62,31 @@ export function UnitsRenderer({ grid }: { grid?: GridMap }) {
 
   const [units, setUnits] = useState<GameEntity[]>(() => Array.from(characterEntities));
   const lastUnitCountRef = useRef<number>(characterEntities.size);
+  const frameCtxRef = useRef<UnitSharedFrameContext>({
+    selectedEntityId: null,
+    houseFloorView: 1,
+    camTarget: undefined,
+    zoom: DEFAULT_CAMERA_ZOOM,
+    maxDistSq: 10000,
+    buildingTypeById: new Map(),
+    buildingVersion: -1,
+    buildingSize: -1,
+  });
 
   useFrame(() => {
     if (characterEntities.size !== lastUnitCountRef.current) {
       lastUnitCountRef.current = characterEntities.size;
       setUnits(Array.from(characterEntities));
     }
+    const store = useGameStore.getState();
+    const ctx = frameCtxRef.current;
+    ctx.selectedEntityId = store.selectedEntityId;
+    ctx.houseFloorView = store.houseFloorView;
+    ctx.camTarget = (window as any).__lastCameraTarget as [number, number] | undefined;
+    ctx.zoom = (window as any).__lastCameraZoom || DEFAULT_CAMERA_ZOOM;
+    const maxDist = getBuildingVisibilityDistance(ctx.zoom);
+    ctx.maxDistSq = maxDist * maxDist;
+    syncBuildingTypes(ctx, store.buildingVersion);
   });
 
   return (
@@ -48,6 +96,7 @@ export function UnitsRenderer({ grid }: { grid?: GridMap }) {
           <Unit3DMemo
             key={unit.id}
             unit={unit}
+            frameCtxRef={frameCtxRef}
             onModelCommit={invalidateBatches}
             grid={grid}
             isSelected={selectedEntityId === unit.id && !unit.isLevy}
@@ -73,110 +122,112 @@ export function UnitsRenderer({ grid }: { grid?: GridMap }) {
           />
         );
       })}
-      <ActiveSpeechBubblesRenderer />
+      <ActiveSpeechBubblesRenderer frameCtxRef={frameCtxRef} />
     </group>
   );
 }
 
-function ActiveSpeechBubblesRenderer() {
-  const isStrategicView = useGameStore((s) => s.isStrategicView);
-  const language = useGameStore((s) => s.language);
-  const [bubbles, setBubbles] = useState<Array<{ id: string; unit: GameEntity; text: string; isBanditLeader: boolean }>>([]);
-  const lastKeyRef = useRef('');
+interface SpeechBubbleSlotState {
+  span: HTMLSpanElement;
+  text: string;
+}
 
-  useFrame(() => {
-    if (isStrategicView) {
-      if (bubbles.length > 0) {
-        lastKeyRef.current = '';
-        setBubbles([]);
-      }
+interface ActiveBubbleEntry {
+  unit: GameEntity;
+  text: string;
+  offsetY: number;
+}
+
+function createSpeechBubbleSlot(): { root: HTMLDivElement; state: SpeechBubbleSlotState } {
+  const root = document.createElement('div');
+  root.className = 'flex flex-col items-center pointer-events-none select-none';
+  const pill = document.createElement('div');
+  pill.className = 'bg-stone-950/95 text-stone-100 text-[10px] font-medium px-2 py-0.5 rounded-lg border border-amber-500/60 shadow-[0_2px_8px_rgba(0,0,0,0.85)] flex items-center gap-1 whitespace-nowrap';
+  const span = document.createElement('span');
+  pill.appendChild(span);
+  const tail = document.createElement('div');
+  tail.className = 'w-1.5 h-1.5 bg-stone-950 border-r border-b border-amber-500/60 rotate-45 -mt-1 shadow-sm';
+  root.append(pill, tail);
+  return { root, state: { span, text: '' } };
+}
+
+function ActiveSpeechBubblesRenderer({ frameCtxRef }: { frameCtxRef: React.RefObject<UnitSharedFrameContext> }) {
+  const gl = useThree((s) => s.gl);
+  const poolRef = useRef<DomOverlayPool<SpeechBubbleSlotState> | null>(null);
+  const activeRef = useRef<ActiveBubbleEntry[]>([]);
+  const scanCounterRef = useRef(0);
+
+  useEffect(() => {
+    const pool = new DomOverlayPool<SpeechBubbleSlotState>(
+      gl.domElement?.parentElement,
+      'absolute inset-0 pointer-events-none overflow-hidden z-[6]',
+    );
+    poolRef.current = pool;
+    return () => {
+      pool.dispose();
+      if (poolRef.current === pool) poolRef.current = null;
+    };
+  }, [gl]);
+
+  useFrame(({ camera, size }) => {
+    const pool = poolRef.current;
+    if (!pool?.container) return;
+    const state = useGameStore.getState();
+    if (state.isStrategicView) {
+      pool.hideFrom(0);
       return;
     }
 
-    const { time, selectedEntityId, houseFloorView } = useGameStore.getState();
-    const curTick = time?.tick ?? 0;
-    const camTarget = (window as any).__lastCameraTarget as [number, number] | undefined;
-    const zoom = (window as any).__lastCameraZoom ?? DEFAULT_CAMERA_ZOOM;
-    const maxDist = Math.max(38, (1200 / zoom) + 12);
-    const maxDistSq = maxDist * maxDist;
+    if ((scanCounterRef.current++ & 3) === 0) {
+      const curTick = state.time?.tick ?? 0;
+      const ctx = frameCtxRef.current;
+      const camTarget = ctx.camTarget;
+      const maxDist = Math.max(38, (1200 / ctx.zoom) + 12);
+      const maxDistSq = maxDist * maxDist;
+      const list = activeRef.current;
+      list.length = 0;
 
-    let key = '';
-    const active: Array<{ id: string; unit: GameEntity; text: string; isBanditLeader: boolean }> = [];
-
-    for (const unit of characterEntities) {
-      const bubble = unit.speechBubble;
-      if (bubble && bubble.text && curTick < (bubble.expiresAtTick || 0) && unit.position) {
+      for (const unit of characterEntities) {
+        const bubble = unit.speechBubble;
+        if (!bubble || !bubble.text || curTick >= (bubble.expiresAtTick || 0) || !unit.position) continue;
         let sleepingBuildingType: string | undefined;
-        if (unit.currentJob?.type === 'sleep' && (unit.currentJob.bedIndex ?? 0) >= 2 && !unit.path?.length) {
-          for (const building of buildingEntities) {
-            if (building.id === unit.currentJob.targetBuildingId) {
-              sleepingBuildingType = building.buildingType;
-              break;
-            }
-          }
+        if (unit.currentJob?.type === 'sleep' && (unit.currentJob.bedIndex ?? 0) >= 2 && !unit.path?.length && unit.currentJob.targetBuildingId) {
+          sleepingBuildingType = ctx.buildingTypeById.get(unit.currentJob.targetBuildingId);
         }
-        if (!isHouseSleeperVisible(unit.currentJob, Boolean(unit.path?.length), sleepingBuildingType, selectedEntityId, houseFloorView)) continue;
-        const ux = unit.position[0];
-        const uz = unit.position[2];
-
+        if (!isHouseSleeperVisible(unit.currentJob, Boolean(unit.path?.length), sleepingBuildingType, ctx.selectedEntityId, ctx.houseFloorView)) continue;
         if (camTarget) {
-          const distSq = (ux - camTarget[0]) ** 2 + (uz - camTarget[1]) ** 2;
+          const distSq = (unit.position[0] - camTarget[0]) ** 2 + (unit.position[2] - camTarget[1]) ** 2;
           if (distSq > maxDistSq) continue;
         }
-
         const isBandit = unit.characterClass === 'bandit' || unit.factionId === 'bandit' || unit.id.startsWith('bandit-');
         const isBanditLeader = isBandit && unit.id.includes('leader');
-        const text = localizeSpeech(bubble.text, language, bubble.type);
-        active.push({ id: unit.id, unit, text, isBanditLeader });
-        key += `${unit.id}:${text};`;
-        if (active.length >= 4) break;
+        list.push({
+          unit,
+          text: localizeSpeech(bubble.text, state.language, bubble.type),
+          offsetY: isBanditLeader ? 1.9 : 1.35,
+        });
+        if (list.length >= 4) break;
       }
     }
 
-    if (key !== lastKeyRef.current) {
-      lastKeyRef.current = key;
-      setBubbles(active);
+    const active = activeRef.current;
+    let slotIdx = 0;
+    for (let i = 0; i < active.length; i++) {
+      const entry = active[i];
+      const pos = entry.unit.position;
+      if (!pos) continue;
+      const slot = pool.acquire(slotIdx++, createSpeechBubbleSlot);
+      if (!slot) continue;
+      if (slot.state.text !== entry.text) {
+        slot.state.text = entry.text;
+        slot.state.span.textContent = entry.text;
+      }
+      pool.projectSlot(slot, pos[0], pos[1] + entry.offsetY, pos[2], camera, size.width, size.height, 'translate(-50%, -100%)');
     }
+    pool.hideFrom(slotIdx);
   });
 
-  if (isStrategicView || bubbles.length === 0) return null;
-
-  return (
-    <>
-      {bubbles.map(({ id, unit, text, isBanditLeader }) => (
-        <ActiveBubbleItem key={id} unit={unit} text={text} isBanditLeader={isBanditLeader} />
-      ))}
-    </>
-  );
-}
-
-function ActiveBubbleItem({ unit, text, isBanditLeader }: { unit: GameEntity; text: string; isBanditLeader: boolean }) {
-  const groupRef = useRef<THREE.Group>(null);
-
-  useFrame(() => {
-    if (!groupRef.current || !unit.position) return;
-    const [ux, uy, uz] = unit.position;
-    groupRef.current.position.set(ux, uy + (isBanditLeader ? 1.9 : 1.35), uz);
-  });
-
-  const [ux, uy, uz] = unit.position || [0, 0, 0];
-
-  return (
-    <group ref={groupRef} position={[ux, uy + (isBanditLeader ? 1.9 : 1.35), uz]}>
-      <Html
-        center
-        zIndexRange={[10, 0]}
-        style={{ pointerEvents: 'none', userSelect: 'none' }}
-      >
-        <div className="flex flex-col items-center pointer-events-none select-none">
-          <div className="bg-stone-950/90 text-stone-100 text-[10px] font-medium px-2 py-0.5 rounded-lg border border-amber-500/60 shadow-[0_2px_8px_rgba(0,0,0,0.85)] flex items-center gap-1 whitespace-nowrap backdrop-blur-[1px]">
-            <span>{text}</span>
-          </div>
-          <div className="w-1.5 h-1.5 bg-stone-950 border-r border-b border-amber-500/60 rotate-45 -mt-1 shadow-sm" />
-        </div>
-      </Html>
-    </group>
-  );
+  return null;
 }
 
 function companionMask(unit: GameEntity): number {
@@ -190,6 +241,7 @@ function companionParentVisible(root: THREE.Group): boolean {
 
 function Unit3D({
   unit,
+  frameCtxRef,
   grid,
   isSelected,
   isGamePaused,
@@ -198,6 +250,7 @@ function Unit3D({
   onModelCommit,
 }: {
   unit: GameEntity;
+  frameCtxRef: React.RefObject<UnitSharedFrameContext>;
   grid?: GridMap;
   unitClass?: string;
   isSelected: boolean;
@@ -249,8 +302,11 @@ function Unit3D({
 
   const prevPhaseRef = useRef<number>(0);
   const prevFootstepRef = useRef<number>(0);
-  const prevJobIdRef = useRef<string | null>(null);
+  const prevJobIdRef = useRef<string | undefined>(undefined);
+  const prevTargetBuildingIdRef = useRef<string | undefined>(undefined);
   const targetBuildingTypeRef = useRef<string | undefined>(undefined);
+  const visMaskRef = useRef<number>(-1);
+  const pausedPoseKeyRef = useRef<string>('');
 
   useFrame(({ clock }, delta) => {
     const nextCompanions = companionMask(unit);
@@ -262,14 +318,13 @@ function Unit3D({
     if (!groupRef.current.parent?.visible) return;
 
     const [ux, uy, uz] = unit.position;
-
+    const ctx = frameCtxRef.current;
     const camTarget = (window as any).__lastCameraTarget;
     const zoom = (window as any).__lastCameraZoom || DEFAULT_CAMERA_ZOOM;
-    let isVisible = true;
     if (camTarget) {
       const distSq = (ux - camTarget[0]) ** 2 + (uz - camTarget[1]) ** 2;
       const maxDist = getBuildingVisibilityDistance(zoom);
-      isVisible = distSq < maxDist * maxDist;
+      const isVisible = distSq < maxDist * maxDist;
       groupRef.current.visible = isVisible;
       if (!isVisible) {
         return;
@@ -289,8 +344,9 @@ function Unit3D({
     const curJobType = curJob?.type;
     const isSleepingNow = !isMovingNow && curJobType === 'sleep';
 
-    if (detailsRef.current) {
-      detailsRef.current.visible = zoom >= 42;
+    const showDetails = zoom >= 42;
+    if (detailsRef.current && detailsRef.current.visible !== showDetails) {
+      detailsRef.current.visible = showDetails;
     }
 
     groupRef.current.position.set(ux, uy || 0, uz);
@@ -306,21 +362,19 @@ function Unit3D({
     const isSittingNow = !isMovingNow && curJobType === 'sit_by_fire';
 
     const targetBuildingId = curJob?.targetBuildingId || unit.workBuildingId;
-    if (curJob?.id !== prevJobIdRef.current) {
-      prevJobIdRef.current = curJob?.id || null;
-      targetBuildingTypeRef.current = undefined;
+    if (curJob?.id !== prevJobIdRef.current || targetBuildingId !== prevTargetBuildingIdRef.current || ctx.buildingSize !== buildingEntities.size) {
+      prevJobIdRef.current = curJob?.id;
+      prevTargetBuildingIdRef.current = targetBuildingId;
       if (targetBuildingId) {
-        for (const b of buildingEntities) {
-          if (b.id === targetBuildingId) {
-            targetBuildingTypeRef.current = b.buildingType;
-            break;
-          }
-        }
+        syncBuildingTypes(ctx, useGameStore.getState().buildingVersion);
+        targetBuildingTypeRef.current = ctx.buildingTypeById.get(targetBuildingId);
+      } else {
+        targetBuildingTypeRef.current = undefined;
       }
     }
     const targetBuildingType = targetBuildingTypeRef.current;
-    const { selectedEntityId, houseFloorView } = useGameStore.getState();
-    if (!isHouseSleeperVisible(curJob, Boolean(curPath?.length), targetBuildingType, selectedEntityId, houseFloorView)) {
+    const storeState = useGameStore.getState();
+    if (!isHouseSleeperVisible(curJob, Boolean(curPath?.length), targetBuildingType, storeState.selectedEntityId, storeState.houseFloorView)) {
       groupRef.current.visible = false;
       return;
     }
@@ -359,17 +413,41 @@ function Unit3D({
     const isMilitiaSword = Boolean(unit.isLevy && unit.militiaWeapon === 'sword');
     const isMilitiaBow = Boolean(unit.isLevy && unit.militiaWeapon === 'bow');
 
-    if (twoHandedRigRef.current) twoHandedRigRef.current.visible = isActivelyChoppingNow;
-    if (standardArmsRef.current) standardArmsRef.current.visible = !isActivelyChoppingNow;
-    if (hammerRef.current) hammerRef.current.visible = isActivelyBuildingNow;
-    if (pickaxeRef.current) pickaxeRef.current.visible = isActivelyMiningNow;
-    if (spearRef.current) spearRef.current.visible = isMilitiaSpear && !isSleepingNow && !isSittingNow;
-    if (bowRef.current) bowRef.current.visible = isMilitiaBow && !isSleepingNow && !isSittingNow;
-    if (swordRef.current) swordRef.current.visible = (isActivelyFightingNow || isMilitiaSword || (isBandit && !isSleepingNow && !isSittingNow));
-    if (scepterRef.current) scepterRef.current.visible = isLord && !isMovingNow && !isSleepingNow && !isSittingNow;
-    if (shadowDiscRef.current) shadowDiscRef.current.visible = !isSleepingNow;
+    const showSpear = isMilitiaSpear && !isSleepingNow && !isSittingNow;
+    const showBow = isMilitiaBow && !isSleepingNow && !isSittingNow;
+    const showSword = isActivelyFightingNow || isMilitiaSword || (isBandit && !isSleepingNow && !isSittingNow);
+    const showScepter = isLord && !isMovingNow && !isSleepingNow && !isSittingNow;
+    const showShadow = !isSleepingNow;
+    const visMask =
+      (isActivelyChoppingNow ? 1 : 0) |
+      (isActivelyBuildingNow ? 2 : 0) |
+      (isActivelyMiningNow ? 4 : 0) |
+      (showSpear ? 8 : 0) |
+      (showBow ? 16 : 0) |
+      (showSword ? 32 : 0) |
+      (showScepter ? 64 : 0) |
+      (showShadow ? 128 : 0);
+
+    if (visMask !== visMaskRef.current) {
+      visMaskRef.current = visMask;
+      if (twoHandedRigRef.current) twoHandedRigRef.current.visible = isActivelyChoppingNow;
+      if (standardArmsRef.current) standardArmsRef.current.visible = !isActivelyChoppingNow;
+      if (hammerRef.current) hammerRef.current.visible = isActivelyBuildingNow;
+      if (pickaxeRef.current) pickaxeRef.current.visible = isActivelyMiningNow;
+      if (spearRef.current) spearRef.current.visible = showSpear;
+      if (bowRef.current) bowRef.current.visible = showBow;
+      if (swordRef.current) swordRef.current.visible = showSword;
+      if (scepterRef.current) scepterRef.current.visible = showScepter;
+      if (shadowDiscRef.current) shadowDiscRef.current.visible = showShadow;
+    }
 
     if (isGamePaused) {
+      const pauseAngle = isSleepingNow
+        ? (curJob?.targetAngle !== undefined ? curJob.targetAngle : (facingAngle.current || 0))
+        : (isSittingNow && curJob?.targetAngle !== undefined ? curJob.targetAngle : facingAngle.current);
+      const poseKey = `${isSleepingNow ? 'sleep' : isSittingNow ? 'sit' : 'idle'}:${pauseAngle.toFixed(4)}`;
+      if (pausedPoseKeyRef.current === poseKey) return;
+      pausedPoseKeyRef.current = poseKey;
       if (isSleepingNow) {
         const bedAngle = curJob?.targetAngle !== undefined ? curJob.targetAngle : (facingAngle.current || 0);
         const offX = 0.30 * Math.sin(bedAngle);
@@ -422,6 +500,7 @@ function Unit3D({
       return;
     }
 
+    if (pausedPoseKeyRef.current !== '') pausedPoseKeyRef.current = '';
     let targetAngle = facingAngle.current;
 
     const isTileTargetedJob =
@@ -474,9 +553,6 @@ function Unit3D({
     const turnRate = isMovingNow ? 6.5 : 9.0;
     facingAngle.current += diff * Math.min(1.0, turnRate * (delta || 0.016));
 
-    if (characterBodyRef.current && !isSleepingNow) {
-      characterBodyRef.current.rotation.y = facingAngle.current;
-    }
     prevPos.current[0] = ux;
     prevPos.current[1] = uz;
 
@@ -506,7 +582,7 @@ function Unit3D({
       action = 'idle';
     }
 
-    const t = clock.getElapsedTime();
+    const t = clock.elapsedTime;
     const phase = (t * 4.8) % (Math.PI * 2);
 
     if (action === 'chop_standing' || action === 'chop_fallen') {
@@ -545,7 +621,7 @@ function Unit3D({
       if (characterBodyRef.current) {
         characterBodyRef.current.rotation.order = 'XYZ';
         characterBodyRef.current.rotation.set(0, facingAngle.current, -diff * 0.12);
-        characterBodyRef.current.position.set(0, Math.abs(Math.sin(t * 8)) * 0.03, 0);
+        characterBodyRef.current.position.set(0, Math.abs(walkCycle) * 0.03, 0);
       }
     } else if (action === 'chop_standing') {
       let rigRotX = 0;
@@ -1135,7 +1211,7 @@ function MuleCompanion({
     prevUnitPos.current[0] = uX;
     prevUnitPos.current[1] = uZ;
 
-    const t = clock.getElapsedTime();
+    const t = clock.elapsedTime;
     let isMoving = !isGamePaused && Boolean(unit.path && unit.path.length > 0) && distMoved > 0.0005;
 
     if (unit.muleTransition === 'taking' || unit.muleTransition === 'returning') {
@@ -1205,8 +1281,9 @@ function MuleCompanion({
       logRef.current.visible = isHaulingLog;
     }
     if (materialsRef.current) {
-      const hasMats = Boolean(unit.inventory && Object.values(unit.inventory).some((amt) => (amt || 0) > 0));
-      materialsRef.current.visible = !isHaulingLog && hasMats;
+      const hasMats = hasAnyInventoryItem(unit.inventory);
+      const showMats = !isHaulingLog && hasMats;
+      if (materialsRef.current.visible !== showMats) materialsRef.current.visible = showMats;
     }
   });
 
@@ -1298,7 +1375,7 @@ function HorseCartCompanion({
     prevUnitPos.current[0] = uX;
     prevUnitPos.current[1] = uZ;
 
-    const t = clock.getElapsedTime();
+    const t = clock.elapsedTime;
     const isMoving = !isGamePaused && Boolean(unit.path && unit.path.length > 0) && distMoved > 0.0005;
 
     const targetX = -0.65;
