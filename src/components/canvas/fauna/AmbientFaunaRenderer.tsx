@@ -1,11 +1,16 @@
 import { DEFAULT_CAMERA_ZOOM } from '../../../constants/camera';
 import { FAUNA_LOD } from '../../../constants/rendering';
-import { memo, useMemo, useRef } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { GridMap } from '../../../engine/grid/GridMap';
 import { useGameStore } from '../../../store/useGameStore';
 import { useHiddenGroupCulling } from '../performance/hiddenGroupCulling';
+import { registerSurfaceBatchMaterial } from '../performance/colorBatchMaterials';
+import { useBuildingMeshBatches } from '../buildings/useBuildingMeshBatches';
+
+type FaunaTickFn = (delta: number, camTarget: [number, number] | undefined, animalMaxDistSq: number, flockMaxDistSq: number) => void;
+const ALLOW_SHEARED_BATCHING = { allowShearedBatching: true };
 
 interface Props {
   grid: GridMap;
@@ -126,6 +131,8 @@ const FAUNA_MATS = {
   hoof: new THREE.MeshStandardMaterial({ color: '#312b28', roughness: 0.95, flatShading: true }),
 };
 
+for (const material of Object.values(FAUNA_MATS)) registerSurfaceBatchMaterial(material);
+
 const softShape = (width: number, height: number, depth: number) =>
   new THREE.IcosahedronGeometry(1, 1).scale(width / 2, height / 2, depth / 2);
 
@@ -210,14 +217,13 @@ function wildlifePaused(): boolean {
   return isStrategicView || time.isPaused || time.speedMultiplier === 0;
 }
 
-function BirdFlockGroup({ flock, grid }: { flock: BirdFlock; grid: GridMap }) {
+function BirdFlockGroup({ flock, grid, registerTick }: { flock: BirdFlock; grid: GridMap; registerTick: (fn: FaunaTickFn) => () => void }) {
   const groupRef = useRef<THREE.Group>(null);
   const birdRefs = useRef<THREE.Group[]>([]);
   const leftWingRefs = useRef<THREE.Group[]>([]);
   const rightWingRefs = useRef<THREE.Group[]>([]);
 
-  useFrame((_, delta) => {
-    if (wildlifePaused()) return;
+  useEffect(() => registerTick((delta, camTarget, _animalMaxDistSq, flockMaxDistSq) => {
     if (!groupRef.current) return;
 
     flock.angle += flock.speed * delta;
@@ -226,12 +232,9 @@ function BirdFlockGroup({ flock, grid }: { flock: BirdFlock; grid: GridMap }) {
     const fx = flock.centerX + Math.cos(flock.angle) * flock.radiusX;
     const fz = flock.centerZ + Math.sin(flock.angle) * flock.radiusZ;
 
-    const camTarget = (window as any).__lastCameraTarget;
-    const zoom = (window as any).__lastCameraZoom || DEFAULT_CAMERA_ZOOM;
     if (camTarget) {
       const distSq = (fx - camTarget[0]) ** 2 + (fz - camTarget[1]) ** 2;
-      const maxDist = Math.max(FAUNA_LOD.flockMinDistance, (FAUNA_LOD.flockZoomScale / zoom) + FAUNA_LOD.flockMargin);
-      if (distSq > maxDist * maxDist) {
+      if (distSq > flockMaxDistSq) {
         groupRef.current.visible = false;
         return;
       }
@@ -267,7 +270,7 @@ function BirdFlockGroup({ flock, grid }: { flock: BirdFlock; grid: GridMap }) {
       rWing.rotation.z = -flap;
       bObj.position.y = b.relY + Math.sin(b.wingPhase) * (isGliding ? 0.015 : 0.045);
     });
-  });
+  }), [registerTick, flock, grid]);
 
   return (
     <group ref={groupRef}>
@@ -299,7 +302,7 @@ function BirdFlockGroup({ flock, grid }: { flock: BirdFlock; grid: GridMap }) {
   );
 }
 
-function DeerHerdMember({ deer, grid }: { deer: DeerAnimal; grid: GridMap }) {
+function DeerHerdMember({ deer, grid, registerTick }: { deer: DeerAnimal; grid: GridMap; registerTick: (fn: FaunaTickFn) => () => void }) {
   const rootRef = useRef<THREE.Group>(null);
   const bodyRef = useRef<THREE.Group>(null);
   const neckRef = useRef<THREE.Group>(null);
@@ -310,16 +313,12 @@ function DeerHerdMember({ deer, grid }: { deer: DeerAnimal; grid: GridMap }) {
   const walkPhase = useRef(Math.random() * Math.PI * 2);
   const lifePhase = useRef(deer.x * 0.37 + deer.z * 0.19);
 
-  useFrame((_, delta) => {
-    if (wildlifePaused()) return;
+  useEffect(() => registerTick((delta, camTarget, animalMaxDistSq) => {
     if (!rootRef.current) return;
 
-    const camTarget = (window as any).__lastCameraTarget;
-    const zoom = (window as any).__lastCameraZoom || DEFAULT_CAMERA_ZOOM;
     if (camTarget) {
       const distSq = (deer.x - camTarget[0]) ** 2 + (deer.z - camTarget[1]) ** 2;
-      const maxDist = Math.max(FAUNA_LOD.minDistance, Math.min(FAUNA_LOD.maxDistance, (FAUNA_LOD.zoomScale / zoom) + FAUNA_LOD.margin));
-      const isVis = distSq < maxDist * maxDist;
+      const isVis = distSq < animalMaxDistSq;
       rootRef.current.visible = isVis;
       if (!isVis) return;
     }
@@ -384,7 +383,7 @@ function DeerHerdMember({ deer, grid }: { deer: DeerAnimal; grid: GridMap }) {
 
     rootRef.current.position.set(deer.x, groundH, deer.z);
     rootRef.current.rotation.y = turnToward(rootRef.current.rotation.y, deer.angle, delta);
-  });
+  }), [registerTick, deer, grid]);
 
   const bodyMat = deer.isStag ? FAUNA_MATS.stagBody : [FAUNA_MATS.doeBody, FAUNA_MATS.doeBodyLight, FAUNA_MATS.doeBodyDark][deer.coat];
 
@@ -432,7 +431,7 @@ function DeerHerdMember({ deer, grid }: { deer: DeerAnimal; grid: GridMap }) {
   );
 }
 
-function HareAnimalMember({ hare, grid }: { hare: HareAnimal; grid: GridMap }) {
+function HareAnimalMember({ hare, grid, registerTick }: { hare: HareAnimal; grid: GridMap; registerTick: (fn: FaunaTickFn) => () => void }) {
   const rootRef = useRef<THREE.Group>(null);
   const bodyRef = useRef<THREE.Group>(null);
   const headRef = useRef<THREE.Group>(null);
@@ -441,16 +440,12 @@ function HareAnimalMember({ hare, grid }: { hare: HareAnimal; grid: GridMap }) {
   const lifePhase = useRef(hare.x * 0.37 + hare.z * 0.19);
   const furMat = [FAUNA_MATS.hareFur, FAUNA_MATS.hareFurLight, FAUNA_MATS.hareFurDark][hare.coat];
 
-  useFrame((_, delta) => {
-    if (wildlifePaused()) return;
+  useEffect(() => registerTick((delta, camTarget, animalMaxDistSq) => {
     if (!rootRef.current) return;
 
-    const camTarget = (window as any).__lastCameraTarget;
-    const zoom = (window as any).__lastCameraZoom || DEFAULT_CAMERA_ZOOM;
     if (camTarget) {
       const distSq = (hare.x - camTarget[0]) ** 2 + (hare.z - camTarget[1]) ** 2;
-      const maxDist = Math.max(FAUNA_LOD.minDistance, Math.min(FAUNA_LOD.maxDistance, (FAUNA_LOD.zoomScale / zoom) + FAUNA_LOD.margin));
-      const isVis = distSq < maxDist * maxDist;
+      const isVis = distSq < animalMaxDistSq;
       rootRef.current.visible = isVis;
       if (!isVis) return;
     }
@@ -524,7 +519,7 @@ function HareAnimalMember({ hare, grid }: { hare: HareAnimal; grid: GridMap }) {
 
     rootRef.current.position.set(hare.x, groundH + hopY, hare.z);
     rootRef.current.rotation.y = turnToward(rootRef.current.rotation.y, hare.angle, delta);
-  });
+  }), [registerTick, hare, grid]);
 
   return (
     <group ref={rootRef} position={[hare.x, 0, hare.z]} scale={0.70}>
@@ -555,7 +550,7 @@ function HareAnimalMember({ hare, grid }: { hare: HareAnimal; grid: GridMap }) {
   );
 }
 
-function FoxAnimalMember({ fox, grid }: { fox: FoxAnimal; grid: GridMap }) {
+function FoxAnimalMember({ fox, grid, registerTick }: { fox: FoxAnimal; grid: GridMap; registerTick: (fn: FaunaTickFn) => () => void }) {
   const rootRef = useRef<THREE.Group>(null);
   const bodyRef = useRef<THREE.Group>(null);
   const headRef = useRef<THREE.Group>(null);
@@ -564,16 +559,12 @@ function FoxAnimalMember({ fox, grid }: { fox: FoxAnimal; grid: GridMap }) {
   const lifePhase = useRef(fox.x * 0.37 + fox.z * 0.19);
   const furMat = fox.coat === 0 ? FAUNA_MATS.foxFur : FAUNA_MATS.foxFurDark;
 
-  useFrame((_, delta) => {
-    if (wildlifePaused()) return;
+  useEffect(() => registerTick((delta, camTarget, animalMaxDistSq) => {
     if (!rootRef.current) return;
 
-    const camTarget = (window as any).__lastCameraTarget;
-    const zoom = (window as any).__lastCameraZoom || DEFAULT_CAMERA_ZOOM;
     if (camTarget) {
       const distSq = (fox.x - camTarget[0]) ** 2 + (fox.z - camTarget[1]) ** 2;
-      const maxDist = Math.max(FAUNA_LOD.minDistance, Math.min(FAUNA_LOD.maxDistance, (FAUNA_LOD.zoomScale / zoom) + FAUNA_LOD.margin));
-      const isVis = distSq < maxDist * maxDist;
+      const isVis = distSq < animalMaxDistSq;
       rootRef.current.visible = isVis;
       if (!isVis) return;
     }
@@ -634,7 +625,7 @@ function FoxAnimalMember({ fox, grid }: { fox: FoxAnimal; grid: GridMap }) {
 
     rootRef.current.position.set(fox.x, groundH, fox.z);
     rootRef.current.rotation.y = turnToward(rootRef.current.rotation.y, fox.angle, delta);
-  });
+  }), [registerTick, fox, grid]);
 
   return (
     <group ref={rootRef} position={[fox.x, 0, fox.z]} scale={0.85}>
@@ -674,7 +665,7 @@ function FoxAnimalMember({ fox, grid }: { fox: FoxAnimal; grid: GridMap }) {
   );
 }
 
-function BoarAnimalMember({ boar, grid }: { boar: BoarAnimal; grid: GridMap }) {
+function BoarAnimalMember({ boar, grid, registerTick }: { boar: BoarAnimal; grid: GridMap; registerTick: (fn: FaunaTickFn) => () => void }) {
   const rootRef = useRef<THREE.Group>(null);
   const bodyRef = useRef<THREE.Group>(null);
   const headRef = useRef<THREE.Group>(null);
@@ -682,16 +673,12 @@ function BoarAnimalMember({ boar, grid }: { boar: BoarAnimal; grid: GridMap }) {
   const lifePhase = useRef(boar.x * 0.37 + boar.z * 0.19);
   const bodyMat = boar.coat === 0 ? FAUNA_MATS.boarBody : FAUNA_MATS.boarBodyLight;
 
-  useFrame((_, delta) => {
-    if (wildlifePaused()) return;
+  useEffect(() => registerTick((delta, camTarget, animalMaxDistSq) => {
     if (!rootRef.current) return;
 
-    const camTarget = (window as any).__lastCameraTarget;
-    const zoom = (window as any).__lastCameraZoom || DEFAULT_CAMERA_ZOOM;
     if (camTarget) {
       const distSq = (boar.x - camTarget[0]) ** 2 + (boar.z - camTarget[1]) ** 2;
-      const maxDist = Math.max(FAUNA_LOD.minDistance, Math.min(FAUNA_LOD.maxDistance, (FAUNA_LOD.zoomScale / zoom) + FAUNA_LOD.margin));
-      const isVis = distSq < maxDist * maxDist;
+      const isVis = distSq < animalMaxDistSq;
       rootRef.current.visible = isVis;
       if (!isVis) return;
     }
@@ -757,7 +744,7 @@ function BoarAnimalMember({ boar, grid }: { boar: BoarAnimal; grid: GridMap }) {
 
     rootRef.current.position.set(boar.x, groundH, boar.z);
     rootRef.current.rotation.y = turnToward(rootRef.current.rotation.y, boar.angle, delta);
-  });
+  }), [registerTick, boar, grid]);
 
   return (
     <group ref={rootRef} position={[boar.x, 0, boar.z]} scale={0.80}>
@@ -802,7 +789,28 @@ const BoarAnimalMemberMemo = memo(BoarAnimalMember);
 export function AmbientFaunaRenderer({ grid }: Props) {
   const rootRef = useRef<THREE.Group>(null);
   useHiddenGroupCulling(rootRef);
+  useBuildingMeshBatches(rootRef);
   const isStrategicView = useGameStore((s) => s.isStrategicView);
+  const ticksRef = useRef<Set<FaunaTickFn>>(new Set());
+  const registerTick = useCallback((fn: FaunaTickFn) => {
+    ticksRef.current.add(fn);
+    return () => {
+      ticksRef.current.delete(fn);
+    };
+  }, []);
+
+  useFrame((_, delta) => {
+    if (wildlifePaused()) return;
+    const camTarget = (window as any).__lastCameraTarget as [number, number] | undefined;
+    const zoom = (window as any).__lastCameraZoom || DEFAULT_CAMERA_ZOOM;
+    const animalMaxDist = Math.max(FAUNA_LOD.minDistance, Math.min(FAUNA_LOD.maxDistance, (FAUNA_LOD.zoomScale / zoom) + FAUNA_LOD.margin));
+    const animalMaxDistSq = animalMaxDist * animalMaxDist;
+    const flockMaxDist = Math.max(FAUNA_LOD.flockMinDistance, (FAUNA_LOD.flockZoomScale / zoom) + FAUNA_LOD.flockMargin);
+    const flockMaxDistSq = flockMaxDist * flockMaxDist;
+    for (const tick of ticksRef.current) {
+      tick(delta, camTarget, animalMaxDistSq, flockMaxDistSq);
+    }
+  });
 
   const birdFlocks = useMemo<BirdFlock[]>(() => {
     const list: BirdFlock[] = [];
@@ -947,21 +955,23 @@ export function AmbientFaunaRenderer({ grid }: Props) {
 
   return (
     <group ref={rootRef} visible={!isStrategicView} dispose={null}>
-      {birdFlocks.map((flock) => (
-        <BirdFlockGroupMemo key={flock.id} flock={flock} grid={grid} />
-      ))}
-      {deerHerds.map((deer) => (
-        <DeerHerdMemberMemo key={deer.id} deer={deer} grid={grid} />
-      ))}
-      {hares.map((hare) => (
-        <HareAnimalMemberMemo key={hare.id} hare={hare} grid={grid} />
-      ))}
-      {foxes.map((fox) => (
-        <FoxAnimalMemberMemo key={fox.id} fox={fox} grid={grid} />
-      ))}
-      {boars.map((boar) => (
-        <BoarAnimalMemberMemo key={boar.id} boar={boar} grid={grid} />
-      ))}
+      <group userData={ALLOW_SHEARED_BATCHING}>
+        {birdFlocks.map((flock) => (
+          <BirdFlockGroupMemo key={flock.id} flock={flock} grid={grid} registerTick={registerTick} />
+        ))}
+        {deerHerds.map((deer) => (
+          <DeerHerdMemberMemo key={deer.id} deer={deer} grid={grid} registerTick={registerTick} />
+        ))}
+        {hares.map((hare) => (
+          <HareAnimalMemberMemo key={hare.id} hare={hare} grid={grid} registerTick={registerTick} />
+        ))}
+        {foxes.map((fox) => (
+          <FoxAnimalMemberMemo key={fox.id} fox={fox} grid={grid} registerTick={registerTick} />
+        ))}
+        {boars.map((boar) => (
+          <BoarAnimalMemberMemo key={boar.id} boar={boar} grid={grid} registerTick={registerTick} />
+        ))}
+      </group>
     </group>
   );
 }

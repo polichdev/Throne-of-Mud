@@ -1,6 +1,5 @@
-import { useRef, memo, useState } from 'react';
-import { useFrame } from '@react-three/fiber';
-import { Html } from '@react-three/drei';
+import { useRef, memo, useMemo, useEffect, useCallback } from 'react';
+import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { useGameStore } from '../../store/useGameStore';
@@ -12,6 +11,8 @@ import { mergeStaticMeshParts } from './buildings/staticMeshParts';
 import type { StaticMeshPart } from './buildings/staticMeshParts';
 import { useHiddenGroupCulling } from './performance/hiddenGroupCulling';
 import { optimizePointLightMaterial } from './performance/pointLightRange';
+import { registerColorBatchMaterial, registerSurfaceBatchMaterial } from './performance/colorBatchMaterials';
+import { DomOverlayPool } from './performance/domOverlayPool';
 import { useBuildingMeshBatches } from './buildings/useBuildingMeshBatches';
 
 const DEPOSIT_MATS = {
@@ -113,7 +114,14 @@ const DEPOSIT_MATS = {
   mushroomStem: new THREE.MeshStandardMaterial({ color: '#fef3c7', roughness: 0.8, flatShading: true }),
 };
 
-for (const material of Object.values(DEPOSIT_MATS)) if (material instanceof THREE.MeshStandardMaterial) optimizePointLightMaterial(material);
+for (const material of Object.values(DEPOSIT_MATS)) {
+  if (material instanceof THREE.MeshStandardMaterial) {
+    optimizePointLightMaterial(material);
+    if (!material.wireframe && !material.transparent) registerSurfaceBatchMaterial(material);
+  } else if (material instanceof THREE.MeshBasicMaterial && !material.transparent) {
+    registerColorBatchMaterial(material);
+  }
+}
 
 const BERRY_BUSH_CONFIGS = [
   { px: -1.15, pz: -0.75, s: 1.05, mat: DEPOSIT_MATS.berryLeaves1 },
@@ -450,29 +458,339 @@ export function BerryDepositModel() {
   return <group dispose={null}>{berryDepositParts.map((part, i) => <mesh key={i} {...part} />)}</group>;
 }
 
+interface DepositDescriptor {
+  id: string;
+  type: ResourceDeposit['type'];
+  position: [number, number, number];
+}
+
+interface DepositRuntime {
+  id: string;
+  type: ResourceDeposit['type'];
+  x: number;
+  y: number;
+  z: number;
+  origX: number;
+  badgeY: number;
+  inView: boolean;
+  showBadge: boolean;
+  node: THREE.Group | null;
+  fish: THREE.Group | null;
+  stagHead: THREE.Group | null;
+  doe1Head: THREE.Group | null;
+  doe2Head: THREE.Group | null;
+}
+
+interface DepositBadgeSlotState {
+  depositId: string;
+  pill: HTMLDivElement;
+  crown: HTMLSpanElement;
+  icon: HTMLSpanElement;
+  amount: HTMLSpanElement;
+  max: HTMLSpanElement;
+  barFill: HTMLDivElement;
+  selectedName: HTMLDivElement;
+  lastSelected: boolean | null;
+  lastRich: boolean | null;
+  lastEmpty: boolean | null;
+  lastAmount: number;
+  lastMax: number;
+  lastPercent: number;
+  lastIcon: string;
+  lastLabel: string;
+  lastCrownTitle: string;
+}
+
+const STATIC_DEPOSIT_USER_DATA = { staticBranch: true };
+
+function computeDepositY(type: ResourceDeposit['type'], pos: [number, number, number], grid?: GridMap): number {
+  const gx = Math.floor(pos[0]);
+  const gz = Math.floor(pos[2]);
+  const groundH = grid?.getTile(gx, gz)?.height ?? 0.05;
+  return type === 'fish' ? 0.05 : Math.max(pos[1] ?? 0.1, groundH + 0.02);
+}
+
+function getDepositBadgeY(type: ResourceDeposit['type']): number {
+  if (type === 'stone') return 2.4;
+  if (type === 'iron') return 2.3;
+  if (type === 'wild_game') return 1.8;
+  if (type === 'berries') return 1.7;
+  return 1.6;
+}
+
+function createDepositBadgeSlot(onSelect: (id: string) => void): { root: HTMLDivElement; state: DepositBadgeSlotState } {
+  const root = document.createElement('div');
+  root.className = 'flex flex-col items-center select-none pointer-events-auto cursor-pointer opacity-95';
+
+  const pill = document.createElement('div');
+  const crown = document.createElement('span');
+  crown.className = 'text-amber-400 text-xs font-bold -ml-0.5';
+  crown.textContent = '👑';
+  crown.style.display = 'none';
+
+  const icon = document.createElement('span');
+  icon.className = 'text-sm leading-none drop-shadow';
+
+  const counter = document.createElement('div');
+  counter.className = 'flex items-baseline gap-0.5 text-xs font-bold tracking-tight';
+  const amount = document.createElement('span');
+  const slash = document.createElement('span');
+  slash.className = 'text-[10px] text-stone-400 font-normal';
+  slash.textContent = '/';
+  const max = document.createElement('span');
+  max.className = 'text-[10px] text-stone-400 font-normal';
+  counter.append(amount, slash, max);
+  pill.append(crown, icon, counter);
+
+  const barTrack = document.createElement('div');
+  barTrack.className = 'w-10 h-1 bg-stone-900 rounded-full mt-0.5 overflow-hidden border border-stone-800';
+  const barFill = document.createElement('div');
+  barTrack.appendChild(barFill);
+
+  const selectedName = document.createElement('div');
+  selectedName.className = 'mt-1 px-2 py-0.5 bg-stone-950 border border-amber-500/70 rounded text-[10px] font-medium text-amber-200 shadow-xl whitespace-nowrap';
+  selectedName.style.display = 'none';
+
+  root.append(pill, barTrack, selectedName);
+
+  const state: DepositBadgeSlotState = {
+    depositId: '',
+    pill,
+    crown,
+    icon,
+    amount,
+    max,
+    barFill,
+    selectedName,
+    lastSelected: null,
+    lastRich: null,
+    lastEmpty: null,
+    lastAmount: -1,
+    lastMax: -1,
+    lastPercent: -1,
+    lastIcon: '',
+    lastLabel: '',
+    lastCrownTitle: '',
+  };
+
+  root.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.depositId) onSelect(state.depositId);
+  });
+
+  return { root, state };
+}
+
 export function ResourceDepositsRenderer({ grid }: { grid?: GridMap }) {
   const rootRef = useRef<THREE.Group>(null);
   useHiddenGroupCulling(rootRef);
   useBuildingMeshBatches(rootRef);
-  const resourceDeposits = useGameStore((state) => state.resourceDeposits);
+  const gl = useThree((state) => state.gl);
+
+  const depositsSignature = useGameStore((state) => {
+    const deps = state.resourceDeposits;
+    if (!deps || deps.length === 0) return '';
+    let sig = '';
+    for (let i = 0; i < deps.length; i++) {
+      const d = deps[i];
+      sig += `${d.id}|${d.type}|${d.position[0]},${d.position[1]},${d.position[2]};`;
+    }
+    return sig;
+  });
+
+  const deposits = useMemo<DepositDescriptor[]>(() => {
+    if (!depositsSignature) return [];
+    return (useGameStore.getState().resourceDeposits ?? []).map((d) => ({
+      id: d.id,
+      type: d.type,
+      position: [d.position[0], d.position[1], d.position[2]],
+    }));
+  }, [depositsSignature]);
+
   const selectedEntityId = useGameStore((state) => state.selectedEntityId);
   const setSelectedEntityId = useGameStore((state) => state.setSelectedEntityId);
   const isStrategicView = useGameStore((state) => state.isStrategicView);
 
-  if (!resourceDeposits || resourceDeposits.length === 0) return null;
+  const runtimesRef = useRef<Map<string, DepositRuntime>>(new Map());
+  const overlayPoolRef = useRef<DomOverlayPool<DepositBadgeSlotState> | null>(null);
+  const frameCounterRef = useRef(0);
+
+  const registerRuntime = useCallback((id: string, runtime: DepositRuntime | null) => {
+    if (runtime) runtimesRef.current.set(id, runtime);
+    else runtimesRef.current.delete(id);
+  }, []);
+
+  useEffect(() => {
+    const pool = new DomOverlayPool<DepositBadgeSlotState>(gl.domElement?.parentElement);
+    overlayPoolRef.current = pool;
+    return () => {
+      pool.dispose();
+      if (overlayPoolRef.current === pool) overlayPoolRef.current = null;
+    };
+  }, [gl]);
+
+  useFrame(({ camera, clock, size }) => {
+    const state = useGameStore.getState();
+    const pool = overlayPoolRef.current;
+
+    if (state.isStrategicView) {
+      frameCounterRef.current = 0;
+      pool?.hideFrom(0);
+      return;
+    }
+
+    const frame = ++frameCounterRef.current;
+    const refreshVisibility = frame % 15 === 0 || frame === 1;
+    const zoom = (window as any).__lastCameraZoom ?? (camera as THREE.OrthographicCamera).zoom ?? 38;
+    const camTarget = (window as any).__lastCameraTarget as [number, number] | undefined;
+    const targetX = camTarget ? camTarget[0] : camera.position.x;
+    const targetZ = camTarget ? camTarget[1] : camera.position.z;
+    const maxDist = Math.max(50, (1800 / zoom) + 16);
+    const maxDistSq = maxDist * maxDist;
+    const selId = state.selectedEntityId;
+    const language = state.language || 'en';
+    const langDict = translations[language] ?? translations.en;
+    const richTitle = langDict.inspector.richDeposit;
+    const depositNames = langDict.deposits;
+    const liveDeposits = state.resourceDeposits;
+    let depositMap: Map<string, ResourceDeposit> | null = null;
+    const t = clock.getElapsedTime();
+    let badgeIdx = 0;
+
+    for (const rt of runtimesRef.current.values()) {
+      const isSelected = selId === rt.id;
+      if (refreshVisibility) {
+        const distSq = (rt.x - targetX) * (rt.x - targetX) + (rt.z - targetZ) * (rt.z - targetZ);
+        const shouldBeInView = distSq < maxDistSq;
+        rt.inView = shouldBeInView;
+        rt.showBadge = isSelected || (shouldBeInView && zoom >= 18 && distSq < 36 * 36);
+        if (rt.node && rt.node.visible !== shouldBeInView) {
+          rt.node.visible = shouldBeInView;
+        }
+      } else if (isSelected && !rt.showBadge) {
+        rt.showBadge = true;
+      }
+
+      if (!rt.inView) continue;
+
+      if (rt.fish && rt.type === 'fish') {
+        const fishCycle = (t * 2.2 + rt.origX) % (Math.PI * 2);
+        if (fishCycle < Math.PI) {
+          rt.fish.position.y = Math.sin(fishCycle) * 0.55;
+          rt.fish.position.x = Math.cos(fishCycle) * 0.5;
+          rt.fish.rotation.z = -Math.cos(fishCycle) * 0.8;
+          rt.fish.visible = true;
+        } else {
+          rt.fish.position.y = -0.2;
+          rt.fish.visible = false;
+        }
+      } else if (rt.type === 'wild_game') {
+        if (rt.stagHead) rt.stagHead.rotation.y = Math.sin(t * 0.6) * 0.35;
+        if (rt.doe1Head) rt.doe1Head.rotation.x = -0.6 + Math.sin(t * 1.8) * 0.2;
+        if (rt.doe2Head) rt.doe2Head.rotation.y = Math.cos(t * 0.8 + 1.2) * 0.4;
+      }
+
+      if (rt.showBadge && pool?.container && liveDeposits) {
+        if (!depositMap) {
+          depositMap = new Map();
+          for (let i = 0; i < liveDeposits.length; i++) {
+            const dep = liveDeposits[i];
+            depositMap.set(dep.id, dep);
+          }
+        }
+        const dep = depositMap.get(rt.id);
+        if (!dep) continue;
+        const slot = pool.acquire(badgeIdx++, () => createDepositBadgeSlot(setSelectedEntityId));
+        if (!slot) continue;
+        const s = slot.state;
+        s.depositId = dep.id;
+        const isEmpty = dep.currentAmount <= 0;
+        const fillPercent = Math.max(0, Math.min(100, Math.round((dep.currentAmount / dep.maxAmount) * 100)));
+        if (s.lastSelected !== isSelected) {
+          s.lastSelected = isSelected;
+          slot.root.className = `flex flex-col items-center select-none pointer-events-auto cursor-pointer ${
+            isSelected ? 'scale-110 -translate-y-1' : 'opacity-95'
+          }`;
+          s.selectedName.style.display = isSelected ? '' : 'none';
+        }
+        if (s.lastRich !== dep.isRich) {
+          s.lastRich = dep.isRich;
+          s.pill.className = `flex items-center gap-1.5 px-2.5 py-1 rounded-full shadow-lg ${
+            dep.isRich
+              ? 'bg-amber-950 border-2 border-amber-400 shadow-[0_0_12px_rgba(245,158,11,0.4)]'
+              : 'bg-stone-950 border border-amber-600/70 shadow-[0_2px_8px_rgba(0,0,0,0.8)]'
+          }`;
+          s.crown.style.display = dep.isRich ? '' : 'none';
+          s.barFill.className = `h-full ${
+            dep.isRich ? 'bg-gradient-to-r from-amber-500 to-yellow-300' : 'bg-amber-500'
+          }`;
+          s.lastEmpty = null;
+        }
+        if (s.lastCrownTitle !== richTitle) {
+          s.lastCrownTitle = richTitle;
+          s.crown.title = richTitle;
+        }
+        if (s.lastIcon !== dep.icon) {
+          s.lastIcon = dep.icon;
+          s.icon.textContent = dep.icon;
+        }
+        if (s.lastEmpty !== isEmpty) {
+          s.lastEmpty = isEmpty;
+          s.amount.className = !isEmpty ? (dep.isRich ? 'text-amber-300' : 'text-stone-100') : 'text-red-400';
+        }
+        if (s.lastAmount !== dep.currentAmount) {
+          s.lastAmount = dep.currentAmount;
+          s.amount.textContent = String(dep.currentAmount);
+        }
+        if (s.lastMax !== dep.maxAmount) {
+          s.lastMax = dep.maxAmount;
+          s.max.textContent = String(dep.maxAmount);
+        }
+        if (s.lastPercent !== fillPercent) {
+          s.lastPercent = fillPercent;
+          s.barFill.style.width = `${fillPercent}%`;
+        }
+        if (isSelected) {
+          const label = depositNames?.[dep.id]?.name || dep.name;
+          if (s.lastLabel !== label) {
+            s.lastLabel = label;
+            s.selectedName.textContent = label;
+          }
+        }
+        pool.projectSlot(slot, rt.x, rt.y + rt.badgeY, rt.z, camera, size.width, size.height);
+      }
+    }
+
+    pool?.hideFrom(badgeIdx);
+  });
+
+  if (deposits.length === 0) return null;
+
+  const selectedDeposit = selectedEntityId
+    ? deposits.find((d) => d.id === selectedEntityId)
+    : undefined;
+  const selectedY = selectedDeposit ? computeDepositY(selectedDeposit.type, selectedDeposit.position, grid) : 0;
 
   return (
-    <group ref={rootRef} dispose={null} visible={!isStrategicView}>
-      {resourceDeposits.map((dep) => (
-        <DepositNodeMemo
-          key={dep.id}
-          deposit={dep}
-          grid={grid}
-          isSelected={selectedEntityId === dep.id}
-          onSelect={setSelectedEntityId}
-        />
-      ))}
-    </group>
+    <>
+      <group ref={rootRef} dispose={null} visible={!isStrategicView}>
+        {deposits.map((dep) => (
+          <DepositNodeMemo
+            key={dep.id}
+            deposit={dep}
+            grid={grid}
+            onSelect={setSelectedEntityId}
+            registerRuntime={registerRuntime}
+          />
+        ))}
+      </group>
+      {selectedDeposit && !isStrategicView && (
+        <mesh position={[selectedDeposit.position[0], selectedY + 0.05, selectedDeposit.position[2]]} rotation={[-Math.PI / 2, 0, 0]}>
+          <ringGeometry args={[1.6, 1.9, 32]} />
+          <meshBasicMaterial color="#f59e0b" side={THREE.DoubleSide} />
+        </mesh>
+      )}
+    </>
   );
 }
 
@@ -481,13 +799,13 @@ const DepositNodeMemo = memo(DepositNode);
 function DepositNode({
   deposit,
   grid,
-  isSelected,
   onSelect,
+  registerRuntime,
 }: {
-  deposit: ResourceDeposit;
+  deposit: DepositDescriptor;
   grid?: GridMap;
-  isSelected: boolean;
   onSelect: (id: string) => void;
+  registerRuntime: (id: string, runtime: DepositRuntime | null) => void;
 }) {
   const nodeRef = useRef<THREE.Group>(null);
   useHiddenGroupCulling(nodeRef);
@@ -495,86 +813,37 @@ function DepositNode({
   const stagHeadRef = useRef<THREE.Group>(null);
   const doe1HeadRef = useRef<THREE.Group>(null);
   const doe2HeadRef = useRef<THREE.Group>(null);
-  const [showBadge, setShowBadge] = useState(false);
-  const inViewRef = useRef(false);
-  const showBadgeRef = useRef(false);
-  const frameCount = useRef(0);
 
   const [x, , z] = deposit.position;
-  const gx = Math.floor(x);
-  const gz = Math.floor(z);
-  const groundH = grid?.getTile(gx, gz)?.height ?? 0.05;
-  const y = deposit.type === 'fish' ? 0.05 : Math.max(deposit.position[1] ?? 0.1, groundH + 0.02);
+  const y = computeDepositY(deposit.type, deposit.position, grid);
+  const badgeY = getDepositBadgeY(deposit.type);
+  const isStatic = deposit.type !== 'fish' && deposit.type !== 'wild_game';
 
-  useFrame(({ camera, clock }) => {
-    if (useGameStore.getState().isStrategicView) {
-      frameCount.current = 0;
-      return;
-    }
-    frameCount.current++;
-
-    if (frameCount.current % 15 === 0 || frameCount.current === 1) {
-      const zoom = (window as any).__lastCameraZoom ?? (camera as THREE.OrthographicCamera).zoom ?? 38;
-      const camTarget = (window as any).__lastCameraTarget as [number, number] | undefined;
-      const targetX = camTarget ? camTarget[0] : camera.position.x;
-      const targetZ = camTarget ? camTarget[1] : camera.position.z;
-      const distSq = (x - targetX) * (x - targetX) + (z - targetZ) * (z - targetZ);
-
-      const maxDist = Math.max(50, (1800 / zoom) + 16);
-      const shouldBeInView = distSq < maxDist * maxDist;
-      inViewRef.current = shouldBeInView;
-      const shouldShowBadge = isSelected || (shouldBeInView && zoom >= 18 && distSq < 36 * 36);
-      if (shouldShowBadge !== showBadgeRef.current) {
-        showBadgeRef.current = shouldShowBadge;
-        setShowBadge(shouldShowBadge);
-      }
-      if (nodeRef.current && nodeRef.current.visible !== shouldBeInView) {
-        nodeRef.current.visible = shouldBeInView;
-      }
-    }
-
-    if (!inViewRef.current) return;
-
-    const t = clock.getElapsedTime();
-
-    if (fishRef.current && deposit.type === 'fish') {
-      const fishCycle = (t * 2.2 + deposit.position[0]) % (Math.PI * 2);
-      if (fishCycle < Math.PI) {
-        fishRef.current.position.y = Math.sin(fishCycle) * 0.55;
-        fishRef.current.position.x = Math.cos(fishCycle) * 0.5;
-        fishRef.current.rotation.z = -Math.cos(fishCycle) * 0.8;
-        fishRef.current.visible = true;
-      } else {
-        fishRef.current.position.y = -0.2;
-        fishRef.current.visible = false;
-      }
-    }
-
-    if (deposit.type === 'wild_game') {
-      if (stagHeadRef.current) {
-        stagHeadRef.current.rotation.y = Math.sin(t * 0.6) * 0.35;
-      }
-      if (doe1HeadRef.current) {
-        doe1HeadRef.current.rotation.x = -0.6 + Math.sin(t * 1.8) * 0.2;
-      }
-      if (doe2HeadRef.current) {
-        doe2HeadRef.current.rotation.y = Math.cos(t * 0.8 + 1.2) * 0.4;
-      }
-    }
-  });
-
-  const fillPercent = Math.max(0, Math.min(100, Math.round((deposit.currentAmount / deposit.maxAmount) * 100)));
-
-  let badgeY = 1.6;
-  if (deposit.type === 'stone') badgeY = 2.4;
-  else if (deposit.type === 'iron') badgeY = 2.3;
-  else if (deposit.type === 'wild_game') badgeY = 1.8;
-  else if (deposit.type === 'berries') badgeY = 1.7;
+  useEffect(() => {
+    registerRuntime(deposit.id, {
+      id: deposit.id,
+      type: deposit.type,
+      x,
+      y,
+      z,
+      origX: deposit.position[0],
+      badgeY,
+      inView: true,
+      showBadge: false,
+      node: nodeRef.current,
+      fish: fishRef.current,
+      stagHead: stagHeadRef.current,
+      doe1Head: doe1HeadRef.current,
+      doe2Head: doe2HeadRef.current,
+    });
+    return () => registerRuntime(deposit.id, null);
+  }, [deposit.id, deposit.type, x, y, z, badgeY, registerRuntime]);
 
   return (
     <group
       ref={nodeRef}
       position={[x, y, z]}
+      userData={isStatic ? STATIC_DEPOSIT_USER_DATA : undefined}
       dispose={null}
     >
       <group raycast={() => null}>
@@ -803,88 +1072,6 @@ function DepositNode({
         <cylinderGeometry args={[2.0, 2.0, 1.5, 8]} />
         <meshBasicMaterial visible={false} />
       </mesh>
-
-      {isSelected && (
-        <mesh position={[0, 0.05, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[1.6, 1.9, 32]} />
-          <meshBasicMaterial color="#f59e0b" side={THREE.DoubleSide} />
-        </mesh>
-      )}
-
-      {showBadge && <DepositBadge deposit={deposit} isSelected={isSelected} onSelect={onSelect} badgeY={badgeY} fillPercent={fillPercent} />}
     </group>
-  );
-}
-
-function DepositBadge({ deposit, isSelected, onSelect, badgeY, fillPercent }: {
-  deposit: ResourceDeposit;
-  isSelected: boolean;
-  onSelect: (id: string) => void;
-  badgeY: number;
-  fillPercent: number;
-}) {
-  const isStrategicView = useGameStore((state) => state.isStrategicView);
-  const language = useGameStore((state) => state.language);
-  const richDepositTitle = translations[language].inspector.richDeposit;
-  if (isStrategicView) return null;
-  return (
-    <Html
-      position={[0, badgeY, 0]}
-      center
-      zIndexRange={[10, 0]}
-      style={{
-        pointerEvents: 'none',
-        userSelect: 'none',
-      }}
-    >
-      <div
-        onClick={(e) => {
-          e.stopPropagation();
-          onSelect(deposit.id);
-        }}
-        className={`group flex flex-col items-center select-none pointer-events-auto cursor-pointer ${
-          isSelected ? 'scale-110 -translate-y-1' : 'opacity-95'
-        }`}
-      >
-        <div
-          className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full shadow-lg ${
-            deposit.isRich
-              ? 'bg-amber-950 border-2 border-amber-400 shadow-[0_0_12px_rgba(245,158,11,0.4)]'
-              : 'bg-stone-950 border border-amber-600/70 shadow-[0_2px_8px_rgba(0,0,0,0.8)]'
-          }`}
-        >
-          {deposit.isRich && (
-            <span className="text-amber-400 text-xs font-bold -ml-0.5" title={richDepositTitle}>
-              👑
-            </span>
-          )}
-
-          <span className="text-sm leading-none drop-shadow">{deposit.icon}</span>
-
-          <div className="flex items-baseline gap-0.5 text-xs font-bold tracking-tight">
-            <span className={deposit.currentAmount > 0 ? (deposit.isRich ? 'text-amber-300' : 'text-stone-100') : 'text-red-400'}>
-              {deposit.currentAmount}
-            </span>
-            <span className="text-[10px] text-stone-400 font-normal">/</span>
-            <span className="text-[10px] text-stone-400 font-normal">{deposit.maxAmount}</span>
-          </div>
-        </div>
-
-        <div className="w-10 h-1 bg-stone-900 rounded-full mt-0.5 overflow-hidden border border-stone-800">
-          <div
-            className={`h-full ${
-              deposit.isRich ? 'bg-gradient-to-r from-amber-500 to-yellow-300' : 'bg-amber-500'
-            }`}
-            style={{ width: `${fillPercent}%` }}
-          />
-        </div>
-
-        {isSelected && (
-          <div className="mt-1 px-2 py-0.5 bg-stone-950 border border-amber-500/70 rounded text-[10px] font-medium text-amber-200 shadow-xl whitespace-nowrap">
-            {translations[language]?.deposits?.[deposit.id]?.name || deposit.name}
-          </div>
-        )}
-      </div>
-    </Html>
   );
 }
