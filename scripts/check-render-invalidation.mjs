@@ -9,7 +9,7 @@ async function load(relative) {
   return import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
 }
 const { BuildingShadowState } = await load('../src/components/canvas/performance/BuildingShadowState.ts');
-const { isBucketInBounds, markInstancePrefixForUpload } = await load('../src/components/canvas/performance/instanceUploads.ts');
+const { markInstancePrefixForUpload } = await load('../src/components/canvas/performance/instanceUploads.ts');
 
 const cache = new BuildingShadowState();
 const house = { id: 'home', buildingType: 'peasant_house', position: [3, 0, 4], gridPosition: [1, 3], houseTier: 1, isCompleted: true };
@@ -37,10 +37,6 @@ assert.equal(cache.update(buildings, null, 2), true, 'Same-count replacement is 
 buildings.clear();
 assert.equal(cache.update(buildings, null, 2), true, 'Demolition/removal updates cached shadows');
 
-const bounds = { minBx: 2, maxBx: 5, minBz: 3, maxBz: 7 };
-assert.equal(isBucketInBounds(2, 3, bounds), true);
-assert.equal(isBucketInBounds(5, 7, bounds), true);
-for (const [x, z] of [[1, 4], [6, 4], [3, 2], [3, 8]]) assert.equal(isBucketInBounds(x, z, bounds), false);
 const matrices = new THREE.InstancedBufferAttribute(new Float32Array(6000 * 16), 16);
 markInstancePrefixForUpload(matrices, 350);
 assert.deepEqual(matrices.updateRanges, [{ start: 0, count: 350 * 16 }]);
@@ -56,7 +52,7 @@ assert.equal(matrices.updateRanges[0].count, matrices.array.length, 'Upload stay
 const colors = new THREE.InstancedBufferAttribute(new Float32Array(2000 * 3), 3);
 markInstancePrefixForUpload(colors, 120);
 assert.deepEqual(colors.updateRanges, [{ start: 0, count: 360 }], 'Color ranges use three components per instance');
-console.log('Shadow geometry invalidation, unrelated revisions, inspection, mutable changes, foliage bounds and bounded prefix uploads passed.');
+console.log('Shadow geometry invalidation, unrelated revisions, inspection, mutable changes and bounded prefix uploads passed.');
 
 const { measureRenderSubmission } = await load('../src/components/canvas/performance/renderSubmission.ts');
 let clock = 0, received;

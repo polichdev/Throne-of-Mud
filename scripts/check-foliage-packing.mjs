@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import ts from 'typescript';
 import * as THREE from 'three';
+import { CAMERA_DISTANCE, CAMERA_HEIGHT, CAMERA_CLIPPING, DEFAULT_CAMERA_ANGLE, DEFAULT_CAMERA_ZOOM } from '../src/constants/camera.ts';
+import { FoliageBucketVisibility } from '../src/components/canvas/performance/FoliageBucketVisibility.ts';
 import { PackedMatrixList } from '../src/components/canvas/performance/PackedMatrixList.ts';
 
 const sourceAt = relative => ts.createSourceFile(relative, fs.readFileSync(new URL(relative, import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -15,17 +17,17 @@ const mathSource = sourceAt('../src/utils/mathUtils.ts');
 const { pseudoRandom, distanceSq2D } = new Function(`${js(['pseudoRandom', 'distanceSq2D'].map(name => declaration(mathSource, name).getText(mathSource)).join('\n'))}; return {pseudoRandom,distanceSq2D};`)();
 const treeSource = sourceAt('../src/engine/world/foliageGeneration.ts');
 const getTreeProceduralData = new Function('pseudoRandom', `${js(declaration(treeSource, 'getTreeProceduralData').getText(treeSource))}; return getTreeProceduralData;`)(pseudoRandom);
-import { HIGHWAYS } from '../src/constants/worldLayout.ts';
+import { FOLIAGE_BUCKET_SIZE, HIGHWAYS } from '../src/constants/worldLayout.ts';
 const gridSource = sourceAt('../src/engine/grid/GridMap.ts');
 const GridMap = new Function('HIGHWAYS', `${js('class GridMap {' + ['getHighwayZ', 'getNorthHighway1X', 'getNorthHighway2X', 'getSouthHighwayX', 'isTradeHighwayTile'].map(name => declaration(gridSource, name).getText(gridSource)).join('\n') + '}')}; return GridMap;`)(HIGHWAYS);
 const foliageSource = sourceAt('../src/components/canvas/FoliageRenderer.tsx');
 const recipe = declaration(foliageSource, 'populateBucketFoliage').getText(foliageSource);
-const compileRecipe = source => new Function('THREE', 'GridMap', 'pseudoRandom', 'distanceSq2D', 'getTreeProceduralData', `const BUCKET_SIZE=16; ${js(source)}; return populateBucketFoliage;`)(THREE, GridMap, pseudoRandom, distanceSq2D, getTreeProceduralData);
+const compileRecipe = source => new Function('THREE', 'GridMap', 'pseudoRandom', 'distanceSq2D', 'getTreeProceduralData', `const BUCKET_SIZE=${FOLIAGE_BUCKET_SIZE}; ${js(source)}; return populateBucketFoliage;`)(THREE, GridMap, pseudoRandom, distanceSq2D, getTreeProceduralData);
 const packedRecipe = compileRecipe(recipe);
 const originalRecipe = compileRecipe(recipe.replace(/bucket\.(\w+)\.clear\(\);/g, 'bucket.$1.length = 0;').replaceAll('push(dummy.matrix)', 'push(dummy.matrix.clone())'));
 const keys = declaration(foliageSource, 'FoliageBucket').members.filter(member => member.type?.getText(foliageSource) === 'PackedMatrixList').map(member => member.name.getText(foliageSource));
-const makeBucket = packed => Object.assign({ cx: 0, cz: 0, flowerColors: [] }, Object.fromEntries(keys.map(key => [key, packed ? new PackedMatrixList() : []])));
-const grid = { width: 65, height: 49, tiles: [] };
+const makeBucket = packed => Object.assign({ bounds: new THREE.Box3(), inView: false, flowerColors: [] }, Object.fromEntries(keys.map(key => [key, packed ? new PackedMatrixList() : []])));
+const grid = { width: 145, height: 129, tiles: [] };
 const terrains = ['grass', 'grass', 'water', 'fertile_soil', 'mud'];
 const foliageTypes = ['tree', 'fallen_tree', 'rock', 'bush', undefined];
 for (let x = 0; x < grid.width; x++) {
@@ -36,7 +38,8 @@ for (let x = 0; x < grid.width; x++) {
 }
 const deposits = [{ type: 'berries', gridPosition: [11, 13] }, { type: 'stone', gridPosition: [31, 17] }];
 let instances = 0, allocatedBytes = 0;
-for (let bx = 0; bx < Math.ceil(grid.width / 16); bx++) for (let bz = 0; bz < Math.ceil(grid.height / 16); bz++) {
+const buckets = [];
+for (let bx = 0; bx < Math.ceil(grid.width / FOLIAGE_BUCKET_SIZE); bx++) for (let bz = 0; bz < Math.ceil(grid.height / FOLIAGE_BUCKET_SIZE); bz++) {
   const packed = makeBucket(true), original = makeBucket(false);
   originalRecipe(original, bx, bz, grid, new THREE.Object3D(), deposits);
   const clone = THREE.Matrix4.prototype.clone;
@@ -61,8 +64,67 @@ for (let bx = 0; bx < Math.ceil(grid.width / 16); bx++) for (let bz = 0; bz < Ma
   packedRecipe(packed, bx, bz, grid, new THREE.Object3D(), deposits);
   assert.deepEqual(keys.map(key => packed[key].byteLength), sizes, 'Dirty bucket regeneration reuses existing buffers');
   for (const key of keys) { const array = new Float32Array(original[key].length * 16); packed[key].copyTo(array, 0, Infinity); assert.deepEqual(array, new Float32Array(original[key].flatMap(matrix => matrix.elements)), 'Regeneration clears previous instances'); }
+  buckets.push({ packed, original, bx, bz });
 }
 assert.ok(instances > 1000);
 assert.ok(allocatedBytes < instances * 16 * 4 * 2, 'Capacity growth stays under twice the live Float32 data');
-console.log(JSON.stringify({ instances, perInstanceMatrixObjectsRemoved: instances, packedAllocatedBytes: allocatedBytes,
-  checks: 'Actual production foliage recipe; exact GPU matrices/colors for terrain, trees/fallen trees, grass, bushes, rocks, water plants, roads/buildings/deposits, truncated uploads, map edges and buffer reuse. No browser/GPU timing claimed.' }));
+
+const camera = new THREE.OrthographicCamera(-720, 720, 450, -450, CAMERA_CLIPPING.near, CAMERA_CLIPPING.far);
+function aimCamera(x, z, angle, zoom) {
+  camera.position.set(x + CAMERA_DISTANCE * Math.sin(angle), CAMERA_HEIGHT, z + CAMERA_DISTANCE * Math.cos(angle));
+  camera.lookAt(x, 0, z);
+  camera.zoom = zoom;
+  camera.updateProjectionMatrix();
+}
+
+const visibility = new FoliageBucketVisibility();
+const packedBuckets = buckets.map(bucket => bucket.packed);
+const point = new THREE.Vector3();
+const cameraFrustum = new THREE.Frustum();
+const viewProjection = new THREE.Matrix4();
+function assertNoVisibleCentersCulled() {
+  cameraFrustum.setFromProjectionMatrix(viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+  for (const { packed, original } of buckets) for (const key of keys) for (const matrix of original[key]) {
+    point.setFromMatrixPosition(matrix);
+    assert.ok(packed.bounds.containsPoint(point), 'Instance center is in its padded bucket bounds');
+    if (cameraFrustum.containsPoint(point)) assert.ok(packed.inView, 'Every instance in view keeps its bucket');
+  }
+}
+
+aimCamera(72, 64, DEFAULT_CAMERA_ANGLE, DEFAULT_CAMERA_ZOOM);
+assert.equal(visibility.update(camera, packedBuckets), true);
+assertNoVisibleCentersCulled();
+assert.equal(visibility.update(camera, packedBuckets), false, 'Stationary view reuses its bucket list');
+const countInstances = bucket => keys.reduce((sum, key) => sum + bucket[key].length, 0);
+const cullInstances = buckets.reduce((sum, { packed }) => sum + (packed.inView ? countInstances(packed) : 0), 0);
+const oldHalfSpan = Math.ceil(1200 / DEFAULT_CAMERA_ZOOM + 8);
+const oldInstances = buckets.reduce((sum, { packed, bx, bz }) => {
+  const wasPacked = bx >= Math.floor((72 - oldHalfSpan) / FOLIAGE_BUCKET_SIZE) && bx <= Math.floor((72 + oldHalfSpan) / FOLIAGE_BUCKET_SIZE) &&
+    bz >= Math.floor((64 - oldHalfSpan) / FOLIAGE_BUCKET_SIZE) && bz <= Math.floor((64 + oldHalfSpan) / FOLIAGE_BUCKET_SIZE);
+  return sum + (wasPacked ? countInstances(packed) : 0);
+}, 0);
+assert.ok(cullInstances < oldInstances * 0.6, 'Default view packs substantially fewer foliage instances than the square radius');
+
+const hidden = packedBuckets.find(bucket => !bucket.inView);
+const savedBounds = hidden.bounds.clone();
+hidden.bounds.copy(packedBuckets.find(bucket => bucket.inView).bounds);
+visibility.invalidateBounds();
+assert.equal(visibility.update(camera, packedBuckets), true, 'New bounds can enter a stationary view');
+assert.equal(hidden.inView, true);
+hidden.bounds.copy(savedBounds);
+visibility.invalidateBounds();
+assert.equal(visibility.update(camera, packedBuckets), true, 'Changed bounds can leave a stationary view');
+
+for (const [x, z, angle, zoom] of [[8, 10, -1.3, 19], [142, 125, 2.9, 55], [64, 66, 0, 24]]) {
+  aimCamera(x, z, angle, zoom);
+  assert.equal(visibility.update(camera, packedBuckets), true, 'Camera pan, rotation and zoom refresh visibility');
+  assertNoVisibleCentersCulled();
+}
+camera.left = -1280;
+camera.right = 1280;
+camera.updateProjectionMatrix();
+assert.equal(visibility.update(camera, packedBuckets), true, 'Viewport resize refreshes visibility');
+assertNoVisibleCentersCulled();
+
+console.log(JSON.stringify({ instances, packedAllocatedBytes: allocatedBytes, defaultViewInstances: { before: oldInstances, after: cullInstances },
+  checks: 'Production foliage matrix/color packing, buffer reuse, camera pan/rotation/zoom/resize, changed bounds, map edges and visible instance centers. Counts use a synthetic terrain fixture.' }));

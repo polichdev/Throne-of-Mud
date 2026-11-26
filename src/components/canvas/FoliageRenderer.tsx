@@ -1,5 +1,6 @@
 import { DEFAULT_CAMERA_ZOOM } from '../../constants/camera';
 import { FOLIAGE_PAGING } from '../../constants/rendering';
+import { FOLIAGE_BUCKET_SIZE } from '../../constants/worldLayout';
 import { useMemo, useLayoutEffect, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
@@ -8,7 +9,8 @@ import { useGameStore } from '../../store/useGameStore';
 import type { ResourceDeposit } from '../../types/game';
 import { getTreeProceduralData } from '../../engine/world/foliageGeneration';
 import { pseudoRandom, distanceSq2D } from '../../utils/mathUtils';
-import { isBucketInBounds, markInstancePrefixForUpload } from './performance/instanceUploads';
+import { markInstancePrefixForUpload } from './performance/instanceUploads';
+import { FoliageBucketVisibility } from './performance/FoliageBucketVisibility';
 import { optimizePointLightMaterial } from './performance/pointLightRange';
 import { PackedMatrixList } from './performance/PackedMatrixList';
 
@@ -294,6 +296,8 @@ function FallingTreeItem({
 interface FoliageBucket {
   cx: number;
   cz: number;
+  bounds: THREE.Box3;
+  inView: boolean;
   bareTrees: PackedMatrixList;
   treeTrunks: PackedMatrixList;
   oakCanopies: PackedMatrixList;
@@ -319,7 +323,7 @@ interface FoliageBucket {
   mushrooms: PackedMatrixList;
 }
 
-const BUCKET_SIZE = 16;
+const BUCKET_SIZE = FOLIAGE_BUCKET_SIZE;
 
 const CAPACITIES = {
   tree: 4500,
@@ -382,16 +386,12 @@ export function FoliageRenderer({ grid }: Props) {
   const mushroomRef = useRef<THREE.InstancedMesh>(null);
 
   const lastUpdateRef = useRef({
-    minBx: -1,
-    maxBx: -1,
-    minBz: -1,
-    maxBz: -1,
     season: '',
     showGrass: true,
-    foliageVersion: -1,
-    strategic: false,
   });
   const forceUpdateRef = useRef(true);
+  const bucketVisibility = useMemo(() => new FoliageBucketVisibility(), []);
+  const visibleBuckets = useMemo<FoliageBucket[]>(() => [], []);
 
   const cols = Math.ceil(grid.width / BUCKET_SIZE);
   const rows = Math.ceil(grid.height / BUCKET_SIZE);
@@ -432,6 +432,8 @@ function populateBucketFoliage(
   const maxX = Math.min(grid.width, minX + BUCKET_SIZE);
   const minZ = bz * BUCKET_SIZE;
   const maxZ = Math.min(grid.height, minZ + BUCKET_SIZE);
+  let minHeight = 0;
+  let maxHeight = 0;
 
   const depositClearings: Array<{ gx: number; gz: number; rSq: number }> = [];
   if (resourceDeposits) {
@@ -460,6 +462,8 @@ function populateBucketFoliage(
       if (inDeposit) continue;
 
       const tileH = tile.height || 0.05;
+      minHeight = Math.min(minHeight, tileH);
+      maxHeight = Math.max(maxHeight, tileH);
       const jitterX = (pseudoRandom(x, z) - 0.5) * 0.35;
       const jitterZ = (pseudoRandom(z, x + 37) - 0.5) * 0.35;
       const posX = x + 0.5 + jitterX;
@@ -695,6 +699,9 @@ function populateBucketFoliage(
       }
     }
   }
+
+  bucket.bounds.min.set(minX - 3, minHeight - 1.5, minZ - 3);
+  bucket.bounds.max.set(maxX + 3, maxHeight + 4, maxZ + 3);
 }
 
   const geos = useMemo(() => ({
@@ -775,6 +782,11 @@ function populateBucketFoliage(
     };
   }, []);
 
+  const treeHitUniforms = useMemo(() => ({
+    uTreeHitCount: { value: 0 },
+    uTreeHits: { value: Array.from({ length: 8 }, () => new THREE.Vector4()) },
+  }), []);
+
   const createTreeMaterial = useMemo(() => {
     return (colorHex: string, _roughness: number = 0.82, isCanopy: boolean = false) => {
       const mat = new THREE.MeshLambertMaterial({
@@ -788,22 +800,13 @@ function populateBucketFoliage(
         }
         shader.uniforms.uTime = { value: 0 };
         shader.uniforms.uCanopyScale = { value: 1.0 };
-        shader.uniforms.uTreeHits = {
-          value: [
-            new THREE.Vector4(0, 0, 0, 0),
-            new THREE.Vector4(0, 0, 0, 0),
-            new THREE.Vector4(0, 0, 0, 0),
-            new THREE.Vector4(0, 0, 0, 0),
-            new THREE.Vector4(0, 0, 0, 0),
-            new THREE.Vector4(0, 0, 0, 0),
-            new THREE.Vector4(0, 0, 0, 0),
-            new THREE.Vector4(0, 0, 0, 0),
-          ],
-        };
+        shader.uniforms.uTreeHitCount = treeHitUniforms.uTreeHitCount;
+        shader.uniforms.uTreeHits = treeHitUniforms.uTreeHits;
 
         shader.vertexShader = `
           uniform float uTime;
           uniform float uCanopyScale;
+          uniform int uTreeHitCount;
           uniform vec4 uTreeHits[8];
           ${shader.vertexShader}
         `.replace(
@@ -823,24 +826,18 @@ function populateBucketFoliage(
           transformed.x += gust * heightFactor * 0.035;
           transformed.z += gust * heightFactor * 0.025;
 
-          for (int i = 0; i < 8; i++) {
+          for (int i = 0; i < uTreeHitCount; i++) {
             vec4 hit = uTreeHits[i];
-            if (hit.w > 0.01) {
-              float d = distance(instPos.xz, hit.xy);
+            if (distance(instPos.xz, hit.xy) < 0.38) {
+              float dt = max(0.0, uTime - hit.z);
+              float decay = exp(-dt * 7.5);
+              float wave = sin(dt * 45.0);
+              float wobble = wave * decay * 0.30 * hit.w;
 
-              if (d < 0.38) {
-                float dt = uTime - hit.z;
-                if (dt >= 0.0 && dt < 0.9) {
-
-                  float decay = exp(-dt * 7.5);
-                  float wobble = sin(dt * 45.0) * decay * 0.30 * hit.w;
-
-                  float swayArm = max(0.2, position.y + (instPos.y > 0.2 ? 0.7 : 0.0));
-                  transformed.x += wobble * swayArm;
-                  transformed.z += wobble * 0.35 * swayArm;
-                  transformed.y -= abs(sin(dt * 45.0)) * decay * 0.03;
-                }
-              }
+              float swayArm = max(0.2, position.y + (instPos.y > 0.2 ? 0.7 : 0.0));
+              transformed.x += wobble * swayArm;
+              transformed.z += wobble * 0.35 * swayArm;
+              transformed.y -= abs(wave) * decay * 0.03;
             }
           }
           `
@@ -849,7 +846,7 @@ function populateBucketFoliage(
 
       return optimizePointLightMaterial(mat);
     };
-  }, []);
+  }, [treeHitUniforms]);
 
   const mats = useMemo(() => ({
     wood: createTreeMaterial('#422817', 0.9, false),
@@ -927,6 +924,8 @@ function populateBucketFoliage(
         const bucket: FoliageBucket = {
           cx: (bx + 0.5) * BUCKET_SIZE,
           cz: (bz + 0.5) * BUCKET_SIZE,
+          bounds: new THREE.Box3(),
+          inView: false,
           bareTrees: new PackedMatrixList(),
           treeTrunks: new PackedMatrixList(),
           oakCanopies: new PackedMatrixList(),
@@ -969,9 +968,10 @@ function populateBucketFoliage(
         const b = bucketList[bucketIdx];
         if (b) {
           populateBucketFoliage(b, bx, bz, grid, dummyObjRef.current, resourceDeposits);
-          if (isBucketInBounds(bx, bz, lastUpdateRef.current)) forceUpdateRef.current = true;
+          if (b.inView) forceUpdateRef.current = true;
         }
       }
+      bucketVisibility.invalidateBounds();
       grid.dirtyFoliageBuckets.clear();
     }
   }
@@ -1015,7 +1015,7 @@ function populateBucketFoliage(
     forceUpdateRef.current = true;
   }, []);
 
-  useFrame(() => {
+  useFrame(({ camera }) => {
     const curZoom = (window as any).__lastCameraZoom ?? DEFAULT_CAMERA_ZOOM;
     const curShowGrass = curZoom >= FOLIAGE_PAGING.grassZoomThreshold;
 
@@ -1023,165 +1023,145 @@ function populateBucketFoliage(
     const camX = camTarget ? camTarget[0] : grid.width / 2;
     const camZ = camTarget ? camTarget[1] : grid.height / 2;
 
-    const { activeTreeHits, time, foliageVersion = 0 } = useGameStore.getState();
+    const { activeTreeHits, time } = useGameStore.getState();
     const curSeason = time?.season || 'Spring';
     const isWinterSeason = curSeason === 'Winter';
 
-    const halfSpan = Math.max(FOLIAGE_PAGING.minSpan, Math.min(FOLIAGE_PAGING.maxSpan, Math.ceil((FOLIAGE_PAGING.zoomScale / curZoom) + FOLIAGE_PAGING.spanMargin)));
-    const minX = Math.max(0, camX - halfSpan);
-    const maxX = Math.min(grid.width, camX + halfSpan);
-    const minZ = Math.max(0, camZ - halfSpan);
-    const maxZ = Math.min(grid.height, camZ + halfSpan);
-
-    const minBx = Math.max(0, Math.floor(minX / BUCKET_SIZE));
-    const maxBx = Math.min(cols - 1, Math.floor(maxX / BUCKET_SIZE));
-    const minBz = Math.max(0, Math.floor(minZ / BUCKET_SIZE));
-    const maxBz = Math.min(rows - 1, Math.floor(maxZ / BUCKET_SIZE));
-
-    const hysteresis = FOLIAGE_PAGING.bucketHysteresis;
-    const boundsChanged =
-      Math.abs(minBx - lastUpdateRef.current.minBx) >= hysteresis ||
-      Math.abs(maxBx - lastUpdateRef.current.maxBx) >= hysteresis ||
-      Math.abs(minBz - lastUpdateRef.current.minBz) >= hysteresis ||
-      Math.abs(maxBz - lastUpdateRef.current.maxBz) >= hysteresis;
-
+    const prepareVisibleBuckets = !isStrategicView || curZoom >= 14;
+    const visibilityChanged = prepareVisibleBuckets && bucketVisibility.update(camera, buckets);
     const seasonChanged = curSeason !== lastUpdateRef.current.season;
     const grassToggled = curShowGrass !== lastUpdateRef.current.showGrass;
 
-    if (
+    if (prepareVisibleBuckets && (
       forceUpdateRef.current ||
-      boundsChanged ||
+      visibilityChanged ||
       seasonChanged ||
       grassToggled
-    ) {
-      if (!isStrategicView || curZoom >= 14) {
-        lastUpdateRef.current = {
-          minBx,
-          maxBx,
-          minBz,
-          maxBz,
-          season: curSeason,
-          showGrass: curShowGrass,
-          foliageVersion,
-          strategic: isStrategicView,
-        };
-        forceUpdateRef.current = false;
+    )) {
+      lastUpdateRef.current.season = curSeason;
+      lastUpdateRef.current.showGrass = curShowGrass;
+      forceUpdateRef.current = false;
 
-        const visibleBuckets: FoliageBucket[] = [];
-        for (let bz = minBz; bz <= maxBz; bz++) {
-          const rowOffset = bz * cols;
-          for (let bx = minBx; bx <= maxBx; bx++) {
-            visibleBuckets.push(buckets[rowOffset + bx]);
+      visibleBuckets.length = 0;
+      for (const bucket of buckets) if (bucket.inView) visibleBuckets.push(bucket);
+
+      visibleBuckets.sort((a, b) => {
+        const da = (a.cx - camX) * (a.cx - camX) + (a.cz - camZ) * (a.cz - camZ);
+        const db = (b.cx - camX) * (b.cx - camX) + (b.cz - camZ) * (b.cz - camZ);
+        return da - db;
+      });
+
+      const updateMesh = (
+        meshRef: React.RefObject<THREE.InstancedMesh | null>,
+        key: keyof FoliageBucket,
+        capacity: number,
+        visibleCondition: boolean
+      ) => {
+        const mesh = meshRef.current;
+        if (!mesh) return;
+
+        if (!visibleCondition) {
+          if (mesh.count !== 0) {
+            mesh.count = 0;
+            mesh.visible = false;
           }
+          return;
         }
 
-        visibleBuckets.sort((a, b) => {
-          const da = (a.cx - camX) * (a.cx - camX) + (a.cz - camZ) * (a.cz - camZ);
-          const db = (b.cx - camX) * (b.cx - camX) + (b.cz - camZ) * (b.cz - camZ);
-          return da - db;
-        });
+        const array = mesh.instanceMatrix.array as Float32Array;
+        let count = 0;
 
-        const updateMesh = (
-          meshRef: React.RefObject<THREE.InstancedMesh | null>,
-          key: keyof FoliageBucket,
-          capacity: number,
-          visibleCondition: boolean
-        ) => {
-          const mesh = meshRef.current;
-          if (!mesh) return;
+        for (let i = 0; i < visibleBuckets.length && count < capacity; i++) {
+          const list = visibleBuckets[i][key] as PackedMatrixList;
+          if (!list || list.length === 0) continue;
+          count += list.copyTo(array, count, capacity - count);
+        }
 
-          if (!visibleCondition) {
-            if (mesh.count !== 0) {
-              mesh.count = 0;
-              mesh.visible = false;
-            }
-            return;
+        if (count === 0 && mesh.count === 0) {
+          mesh.visible = false;
+          return;
+        }
+
+        mesh.count = count;
+        mesh.visible = count > 0;
+        markInstancePrefixForUpload(mesh.instanceMatrix, count);
+      };
+
+      updateMesh(bareWinterTreeRef, 'bareTrees', CAPACITIES.tree, isWinterSeason);
+      updateMesh(treeTrunkRef, 'treeTrunks', CAPACITIES.tree, !isWinterSeason);
+      updateMesh(oakCanopyRef, 'oakCanopies', CAPACITIES.tree, !isWinterSeason);
+      updateMesh(autumnCanopyRef, 'autumnCanopies', CAPACITIES.tree, !isWinterSeason);
+      updateMesh(pineTrunkRef, 'pineTrunks', CAPACITIES.tree, true);
+      updateMesh(pineCanopyRef, 'pineCanopies', CAPACITIES.tree, true);
+
+      updateMesh(stumpRef, 'stumps', CAPACITIES.fallen, true);
+      updateMesh(fallenLogRef, 'fallenLogs', CAPACITIES.fallen, true);
+      updateMesh(fallenOakCanopyRef, 'fallenOakCanopies', CAPACITIES.fallen, !isWinterSeason);
+      updateMesh(fallenAutumnCanopyRef, 'fallenAutumnCanopies', CAPACITIES.fallen, !isWinterSeason);
+      updateMesh(fallenPineCanopyRef, 'fallenPineCanopies', CAPACITIES.fallen, true);
+
+      updateMesh(rockRef, 'rocks', CAPACITIES.rock, true);
+      updateMesh(bareBushRef, 'bareBushes', CAPACITIES.bush, isWinterSeason);
+      updateMesh(bushRef, 'bushes', CAPACITIES.bush, !isWinterSeason);
+
+      updateMesh(tallGrassRef, 'tallGrass', CAPACITIES.tallGrass, curShowGrass && !isWinterSeason);
+      updateMesh(medGrassRef, 'medGrass', CAPACITIES.medGrass, curShowGrass && !isWinterSeason);
+      updateMesh(shortGrassRef, 'shortGrass', CAPACITIES.shortGrass, curShowGrass);
+      updateMesh(reedRef, 'reeds', CAPACITIES.reed, curShowGrass && !isWinterSeason);
+      updateMesh(lilyRef, 'lilies', CAPACITIES.lily, curShowGrass && !isWinterSeason);
+      updateMesh(pebbleRef, 'pebbles', CAPACITIES.pebble, curShowGrass);
+      updateMesh(mushroomRef, 'mushrooms', CAPACITIES.mushroom, curShowGrass && !isWinterSeason);
+
+      const flowerMesh = flowerRef.current;
+      if (flowerMesh) {
+        const renderFlowers = curShowGrass && !isWinterSeason;
+        if (!renderFlowers) {
+          if (flowerMesh.count !== 0) {
+            flowerMesh.count = 0;
+            flowerMesh.visible = false;
           }
-
-          const array = mesh.instanceMatrix.array as Float32Array;
+        } else {
+          const matArray = flowerMesh.instanceMatrix.array as Float32Array;
+          if (!flowerMesh.instanceColor) {
+            flowerMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITIES.flower * 3), 3).setUsage(THREE.DynamicDrawUsage);
+          }
+          const colArray = flowerMesh.instanceColor.array as Float32Array;
           let count = 0;
 
-          for (let i = 0; i < visibleBuckets.length && count < capacity; i++) {
-            const list = visibleBuckets[i][key] as PackedMatrixList;
-            if (!list || list.length === 0) continue;
-            count += list.copyTo(array, count, capacity - count);
+          for (let i = 0; i < visibleBuckets.length && count < CAPACITIES.flower; i++) {
+            const b = visibleBuckets[i];
+            const matsList = b.flowers;
+            const colsList = b.flowerColors;
+            if (!matsList || matsList.length === 0) continue;
+            const copied = matsList.copyTo(matArray, count, CAPACITIES.flower - count);
+            for (let j = 0; j < copied * 3; j++) {
+              colArray[count * 3 + j] = colsList[j];
+            }
+            count += copied;
           }
 
-          if (count === 0 && mesh.count === 0) {
-            mesh.visible = false;
-            return;
-          }
-
-          mesh.count = count;
-          mesh.visible = count > 0;
-          markInstancePrefixForUpload(mesh.instanceMatrix, count);
-        };
-
-        updateMesh(bareWinterTreeRef, 'bareTrees', CAPACITIES.tree, isWinterSeason);
-        updateMesh(treeTrunkRef, 'treeTrunks', CAPACITIES.tree, !isWinterSeason);
-        updateMesh(oakCanopyRef, 'oakCanopies', CAPACITIES.tree, !isWinterSeason);
-        updateMesh(autumnCanopyRef, 'autumnCanopies', CAPACITIES.tree, !isWinterSeason);
-        updateMesh(pineTrunkRef, 'pineTrunks', CAPACITIES.tree, true);
-        updateMesh(pineCanopyRef, 'pineCanopies', CAPACITIES.tree, true);
-
-        updateMesh(stumpRef, 'stumps', CAPACITIES.fallen, true);
-        updateMesh(fallenLogRef, 'fallenLogs', CAPACITIES.fallen, true);
-        updateMesh(fallenOakCanopyRef, 'fallenOakCanopies', CAPACITIES.fallen, !isWinterSeason);
-        updateMesh(fallenAutumnCanopyRef, 'fallenAutumnCanopies', CAPACITIES.fallen, !isWinterSeason);
-        updateMesh(fallenPineCanopyRef, 'fallenPineCanopies', CAPACITIES.fallen, true);
-
-        updateMesh(rockRef, 'rocks', CAPACITIES.rock, true);
-        updateMesh(bareBushRef, 'bareBushes', CAPACITIES.bush, isWinterSeason);
-        updateMesh(bushRef, 'bushes', CAPACITIES.bush, !isWinterSeason);
-
-        updateMesh(tallGrassRef, 'tallGrass', CAPACITIES.tallGrass, curShowGrass && !isWinterSeason);
-        updateMesh(medGrassRef, 'medGrass', CAPACITIES.medGrass, curShowGrass && !isWinterSeason);
-        updateMesh(shortGrassRef, 'shortGrass', CAPACITIES.shortGrass, curShowGrass);
-        updateMesh(reedRef, 'reeds', CAPACITIES.reed, curShowGrass && !isWinterSeason);
-        updateMesh(lilyRef, 'lilies', CAPACITIES.lily, curShowGrass && !isWinterSeason);
-        updateMesh(pebbleRef, 'pebbles', CAPACITIES.pebble, curShowGrass);
-        updateMesh(mushroomRef, 'mushrooms', CAPACITIES.mushroom, curShowGrass && !isWinterSeason);
-
-        const flowerMesh = flowerRef.current;
-        if (flowerMesh) {
-          const renderFlowers = curShowGrass && !isWinterSeason;
-          if (!renderFlowers) {
-            if (flowerMesh.count !== 0) {
-              flowerMesh.count = 0;
-              flowerMesh.visible = false;
-            }
-          } else {
-            const matArray = flowerMesh.instanceMatrix.array as Float32Array;
-            if (!flowerMesh.instanceColor) {
-              flowerMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITIES.flower * 3), 3).setUsage(THREE.DynamicDrawUsage);
-            }
-            const colArray = flowerMesh.instanceColor.array as Float32Array;
-            let count = 0;
-
-            for (let i = 0; i < visibleBuckets.length && count < CAPACITIES.flower; i++) {
-              const b = visibleBuckets[i];
-              const matsList = b.flowers;
-              const colsList = b.flowerColors;
-              if (!matsList || matsList.length === 0) continue;
-              const copied = matsList.copyTo(matArray, count, CAPACITIES.flower - count);
-              for (let j = 0; j < copied * 3; j++) {
-                colArray[count * 3 + j] = colsList[j];
-              }
-              count += copied;
-            }
-
-            if (count > 0 || flowerMesh.count > 0) {
-              flowerMesh.count = count;
-              flowerMesh.visible = count > 0;
-              markInstancePrefixForUpload(flowerMesh.instanceMatrix, count);
-              markInstancePrefixForUpload(flowerMesh.instanceColor, count);
-            }
+          if (count > 0 || flowerMesh.count > 0) {
+            flowerMesh.count = count;
+            flowerMesh.visible = count > 0;
+            markInstancePrefixForUpload(flowerMesh.instanceMatrix, count);
+            markInstancePrefixForUpload(flowerMesh.instanceColor, count);
           }
         }
       }
     }
 
     const t = performance.now() / 1000;
+    const treeHits = treeHitUniforms.uTreeHits.value;
+    let liveTreeHits = 0;
+    for (let i = 0; i < activeTreeHits.length && liveTreeHits < treeHits.length; i++) {
+      const hit = activeTreeHits[i];
+      const age = t - hit.hitTime;
+      if (hit.intensity > 0.01 && age >= 0 && age < 0.9) {
+        treeHits[liveTreeHits++].set(hit.x, hit.z, hit.hitTime, hit.intensity);
+      }
+    }
+    treeHitUniforms.uTreeHitCount.value = liveTreeHits;
+
     const palette = targetPalette[curSeason];
     if (palette) {
       const factor = 0.08;
@@ -1220,17 +1200,6 @@ function populateBucketFoliage(
       }
       if (item.isCanopy && shader.uniforms?.uCanopyScale) {
         shader.uniforms.uCanopyScale.value = canopyScaleRef.current;
-      }
-      if (shader.uniforms?.uTreeHits) {
-        const uniformHits: THREE.Vector4[] = shader.uniforms.uTreeHits.value;
-        for (let j = 0; j < 8; j++) {
-          const hit = activeTreeHits[j];
-          if (hit) {
-            uniformHits[j].set(hit.x, hit.z, hit.hitTime, hit.intensity);
-          } else {
-            uniformHits[j].set(0, 0, 0, 0);
-          }
-        }
       }
     }
   });

@@ -17,11 +17,6 @@ export function getBuildingVisibilityDistance(zoom: number): number {
 }
 
 export const FOLIAGE_PAGING = {
-  minSpan: 36,
-  maxSpan: 54,
-  zoomScale: 1200,
-  spanMargin: 8,
-  bucketHysteresis: 1,
   grassZoomThreshold: 20,
 } as const;
 

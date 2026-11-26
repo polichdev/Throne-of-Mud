@@ -11,6 +11,7 @@ import { world, buildingEntities } from '../../engine/ecs/world';
 import { AssetLoader } from '../../engine/assets/AssetLoader';
 import { audioManager } from '../../engine/audio/AudioManager';
 import { optimizePointLightMaterial } from './performance/pointLightRange';
+import { createTerrainGeometry } from './terrainGeometry';
 import { RoadPlacementPreview, type RoadSnapTarget } from './RoadPlacementPreview';
 import { getSmartRoadPath, isRoadPathValid } from '../../engine/grid/roadGeneration';
 import { getBuildingDoorInfo } from '../../engine/buildings/buildingNavigation';
@@ -323,67 +324,7 @@ export function TerrainRenderer({ grid }: Props) {
     return optimizePointLightMaterial(mat);
   }, [grassTexture, mudTexture, stoneTexture, waterTexture, gridTexture, grid.width, grid.height]);
 
-  const terrainGeometry = useMemo(() => {
-    const w = grid.width;
-    const h = grid.height;
-    const segsX = 128;
-    const segsZ = 128;
-    const geo = new THREE.PlaneGeometry(w, h, segsX, segsZ);
-
-    const lake1X = 72;
-    const lake1Z = 70;
-    const lake1Radius = 3.8;
-
-    const lake2X = 60;
-    const lake2Z = 195;
-    const lake2Radius = 4.2;
-
-    const pos = geo.attributes.position;
-
-    for (let i = 0; i < pos.count; i++) {
-      const lx = pos.getX(i);
-      const ly = pos.getY(i);
-      const wx = lx + w / 2;
-      const wz = h / 2 - ly;
-
-      const dx1 = (wx - lake1X) * 0.90 + (wz - lake1Z) * 0.35;
-      const dz1 = -(wx - lake1X) * 0.35 + (wz - lake1Z) * 0.90;
-      const distLake1 = Math.hypot(dx1, dz1);
-
-      const dx2 = wx - lake2X;
-      const dz2 = (wz - lake2Z) - Math.sin((wx - lake2X) * 0.40) * 1.1;
-      const distLake2 = Math.hypot(dx2, dz2);
-
-      const isHighway = GridMap.isTradeHighwayTile(Math.round(wx), Math.round(wz));
-
-      let elevation = 0.05;
-
-      if (distLake1 < lake1Radius) {
-        const t = distLake1 / lake1Radius;
-        elevation = -0.10 + t * t * 0.04;
-      } else if (distLake1 < lake1Radius + 1.6) {
-        const t = (distLake1 - lake1Radius) / 1.6;
-        const smoothT = t * t * (3.0 - 2.0 * t);
-        elevation = -0.06 + smoothT * 0.11;
-      } else if (distLake2 < lake2Radius) {
-        const t = distLake2 / lake2Radius;
-        elevation = -0.10 + t * t * 0.04;
-      } else if (distLake2 < lake2Radius + 1.8) {
-        const t = (distLake2 - lake2Radius) / 1.8;
-        const smoothT = t * t * (3.0 - 2.0 * t);
-        elevation = -0.06 + smoothT * 0.11;
-      } else if (isHighway) {
-        elevation = 0.05;
-      } else {
-        elevation = 0.05;
-      }
-
-      pos.setZ(i, elevation);
-    }
-
-    geo.computeVertexNormals();
-    return geo;
-  }, [grid.width, grid.height]);
+  const terrainGeometry = useMemo(() => createTerrainGeometry(grid.width, grid.height), [grid.width, grid.height]);
 
   const dioramaBaseGeometry = useMemo(() => {
     return new THREE.BoxGeometry(grid.width, 1.4, grid.height);
