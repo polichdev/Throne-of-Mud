@@ -20,7 +20,6 @@ registerHooks({
   load(url, context, next) {
     if (!url.endsWith('.ts')) return next(url, context);
     let source = fs.readFileSync(new URL(url), 'utf8');
-    // Isolate the search algorithms from procedural world generation and the store.
     if (url.endsWith('/GridMap.ts')) source = 'export class GridMap {}';
     if (url.endsWith('/buildingValidation.ts')) source = 'export const isRoadOverlappingDeposit = () => false;';
     source = source.replaceAll('import.meta.env.BASE_URL', JSON.stringify('./'));

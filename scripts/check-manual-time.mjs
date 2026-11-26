@@ -35,14 +35,12 @@ const reset = () => { state = { resourceDeposits: [], ...createTimeSlice(set, ()
 const advance = n => { for (let i = 0; i < n; i++) state.advanceTick(); };
 
 reset();
-// Older state has no offset. Its calendar progression remains unchanged.
 delete state.time.calendarTickOffset;
 advance(6);
 assert.equal(state.time.minute, 1);
 state.time.tick = timeToTicks(9, 18, 0);
 Object.assign(state.time, ticksToTime(state.time.tick));
 const eveningTick = state.time.tick;
-// Representative timers held on units and in private AI/path-search caches.
 const deadlines = [3, 4, 15, 30, 40, 120].map(delay => eveningTick + delay);
 const lastAIAction = eveningTick - 10;
 for (const hour of [7, 12, 18, 0, 7]) {
@@ -87,7 +85,6 @@ assert.equal(state.time.minute, 0);
 const beforeInvalid = { ...state.time };
 state.setTimeOfDay(NaN);
 assert.deepEqual(state.time, beforeInvalid);
-// The offset survives ordinary JSON state persistence.
 state.time = JSON.parse(JSON.stringify(state.time));
 advance(6);
 assert.equal(state.time.minute, 1);
